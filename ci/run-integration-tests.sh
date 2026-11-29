@@ -344,14 +344,29 @@ wait_for_service_health() {
   return 1
 }
 
+run_adapter_uv() {
+  local package="$1"
+  shift
+  local install_args=(--with pandas --with pyarrow)
+  if [ "$package" = "datus-mongodb" ]; then
+    install_args=(--extra sql --no-editable-package "$package")
+  fi
+  uv run --package "$package" "${install_args[@]}" "$@"
+}
+
 prepare_python_connector_environment() {
   local adapter="$1"
   local package="$2"
   local output="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/datus-${adapter}-environment-$$.log"
 
+  local prepare_args=(python -c "")
+  if [ "$package" = "datus-mongodb" ]; then
+    # Rebuild from this checkout once. A cached wheel may predate source-only changes.
+    prepare_args=(--reinstall-package "$package" python -c 'import datus_mongodb._mongosql')
+  fi
+
   echo "Preparing ${adapter} client environment"
-  if uv run --package "$package" --with pandas --with pyarrow \
-    python -c "" >"$output" 2>&1; then
+  if run_adapter_uv "$package" "${prepare_args[@]}" >"$output" 2>&1; then
     return 0
   fi
 
@@ -384,8 +399,7 @@ wait_for_python_connector_readiness() {
 
   echo "Waiting for ${adapter} client readiness"
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if uv run --package "$package" --with pandas --with pyarrow \
-      python -m "$probe_module" >"$probe_output" 2>&1; then
+    if run_adapter_uv "$package" python -m "$probe_module" >"$probe_output" 2>&1; then
       echo "${adapter} client readiness probe succeeded"
       return 0
     fi
@@ -547,11 +561,7 @@ for adapter in "${selected_adapters[@]}"; do
   prepare_adapter_test_artifacts
   wait_for_adapter_client_readiness
 
-  test_dependencies=(--with pandas --with pyarrow)
-  if [ "$ADAPTER_PACKAGE" = "datus-mongodb" ]; then
-    test_dependencies=(--extra sql)
-  fi
-  uv run --package "$ADAPTER_PACKAGE" --with pytest "${test_dependencies[@]}" \
+  run_adapter_uv "$ADAPTER_PACKAGE" --with pytest \
     pytest "$ADAPTER_TEST_PATH" -m integration --tb=short --verbose
 
   compose_down "$adapter"
