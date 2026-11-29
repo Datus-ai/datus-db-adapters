@@ -349,6 +349,30 @@ def register():
 register()
 ```
 
+### Publishing packages
+
+Run [Publish Package Release](https://github.com/Datus-ai/datus-db-adapters/actions/workflows/publish-package-release.yml)
+from GitHub Actions.
+
+| Release | Inputs |
+| --- | --- |
+| One package | Choose `package`. Set `version` or leave it empty for automatic version selection. |
+| Several packages | Check the boxes for the open-source database or SQL engine adapters you want to publish, such as `datus-mysql` and `datus-starrocks`. Keep `recursive` off and use automatic versions. Checked adapters take precedence over the `package` dropdown. |
+| A package and its downstream packages | Choose the starting `package`, leave the adapter boxes unchecked, and turn on `recursive`. An explicit `version` applies to the starting package. The workflow selects downstream versions automatically. |
+| Resume a reserved batch in a new run | Enter the original Actions run ID in `resume_batch`. Leave `version` blank and all checkboxes off. The workflow uses the original batch's tags and metadata PR. |
+
+The workflow builds and validates all selected packages before reserving their tags. It then publishes the
+validated distributions in dependency order and opens one PR to record the batch after all uploads are
+verified on PyPI.
+
+For a temporary upload failure, use **Re-run failed jobs** to reuse the validated distributions and skip
+completed uploads. If preparation fails or the publishing script needs a fix, merge the fix into `main`
+and use **Re-run all jobs**. The preparation job checks out current `main` and uses the original tags
+for any packages that still need to be published.
+
+If you cannot rerun the original workflow or its artifacts have expired, start a new run with
+`resume_batch`. It rebuilds only the packages that still need to be published, using their tagged commits.
+
 ## Using with Datus Agent
 
 Adapters are automatically discovered via entry points:
