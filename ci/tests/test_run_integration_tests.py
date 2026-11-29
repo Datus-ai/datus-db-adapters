@@ -38,6 +38,30 @@ def test_doris_ci_does_not_reserve_a_fixed_management_port(http_port: str | None
     assert result.stdout.splitlines() == [http_port or "127.0.0.1:0", "49030", "49030"]
 
 
+def test_mongodb_compose_uses_the_same_credentials_for_container_and_client() -> None:
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; export_adapter_env; printf "%s\\n" "$MONGODB_TEST_USER" "$MONGODB_TEST_PASSWORD"',
+            "mongodb-credential-check",
+            str(CI_ROOT / "integration" / "adapters" / "mongodb.sh"),
+        ],
+        env={
+            **os.environ,
+            "DATUS_TEST_MONGODB_USER": "compose_user",
+            "DATUS_TEST_MONGODB_PASSWORD": "compose_password",
+            "MONGODB_TEST_USER": "external_user",
+            "MONGODB_TEST_PASSWORD": "external_password",
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.stdout.splitlines() == ["compose_user", "compose_password"]
+
+
 def test_gaussdb_client_ca_files_are_private_before_export() -> None:
     source = GAUSSDB_DEFINITION.read_text(encoding="utf-8")
 
@@ -197,6 +221,46 @@ def test_oracle_cleanup_scopes_volume_removal_to_selected_compose_project(tmp_pa
     assert calls.read_text(encoding="utf-8").splitlines() == ["compose version", down]
 
 
+def test_mongodb_integration_reuses_one_wheel_install(tmp_path: Path) -> None:
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/usr/bin/env bash\n"
+        'case "$*" in\n'
+        '  "compose version"|info|*" up -d --build"|*" down --remove-orphans -v") exit 0 ;;\n'
+        '  *" ps -q mongodb") echo mongodb-container ;;\n'
+        "  inspect*) echo healthy ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    uv = tmp_path / "uv"
+    uv.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >>"$UV_CALLS"\n', encoding="utf-8")
+    docker.chmod(0o755)
+    uv.chmod(0o755)
+    calls = tmp_path / "uv-calls"
+    result = subprocess.run(
+        [RUNNER, "mongodb"],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "RUNNER_TEMP": str(tmp_path),
+            "UV_CALLS": str(calls),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    prefix = "run --package datus-mongodb --extra sql --no-editable-package datus-mongodb"
+    assert calls.read_text(encoding="utf-8").splitlines() == [
+        f"{prefix} --reinstall-package datus-mongodb python -c import datus_mongodb._mongosql",
+        f"{prefix} python -m ci.integration.readiness.mongodb",
+        f"{prefix} --with pytest pytest datus-mongodb/tests/integration -m integration --tb=short --verbose",
+    ], result.stdout
+
+
 def test_readiness_probes_run_as_modules_to_avoid_driver_shadowing() -> None:
     source = RUNNER.read_text(encoding="utf-8")
 
@@ -233,7 +297,9 @@ def _run_readiness_wait(tmp_path: Path, fake_uv: str) -> tuple[subprocess.Comple
             "set -euo pipefail",
             f"ROOT_DIR={shlex.quote(str(REPO_ROOT))}",
             "sleep() { :; }",
-            _shell_functions("prepare_python_connector_environment", "wait_for_python_connector_readiness"),
+            _shell_functions(
+                "run_adapter_uv", "prepare_python_connector_environment", "wait_for_python_connector_readiness"
+            ),
             "wait_for_python_connector_readiness spark datus-spark",
         ]
     )
