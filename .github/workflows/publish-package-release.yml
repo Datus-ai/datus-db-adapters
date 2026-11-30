@@ -33,6 +33,7 @@ on:
           - datus-hana
           - datus-gaussdb
           - datus-dws
+          - datus-databricks
           - datus-mongodb
       version:
         description: "Manual version applies only to the selected package (the starting package in recursive mode). Downstream packages and multi-checkbox batches use automatic versions."
