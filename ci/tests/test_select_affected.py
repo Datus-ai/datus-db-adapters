@@ -28,6 +28,7 @@ COMPOSE_TARGETS = {
     "greenplum",
     "hive",
     "mongodb",
+    "mssql",
     "spark",
     "oracle",
     "gaussdb",

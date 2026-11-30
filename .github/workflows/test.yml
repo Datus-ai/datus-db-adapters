@@ -160,6 +160,10 @@ jobs:
         if: matrix.adapter == 'mongodb'
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Prepare the Microsoft ODBC driver
+        if: matrix.adapter == 'mssql'
+        run: bash datus-mssql/testkit/prepare-odbc.sh "$RUNNER_TEMP/mssql-odbc" "$GITHUB_ENV"
+
       - name: Run ${{ matrix.adapter }} integration tests
         run: ci/run-integration-tests.sh "${{ matrix.adapter }}"
 

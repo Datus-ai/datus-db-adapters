@@ -10,6 +10,7 @@ PACKAGE_SPECS=(
   "datus-athena:datus-athena/tests/unit"
   "datus-db-core:datus-db-core/tests/unit"
   "datus-sqlalchemy:datus-sqlalchemy/tests/unit"
+  "datus-mssql:datus-mssql/tests/unit"
   "datus-mysql:datus-mysql/tests/unit"
   "datus-postgresql:datus-postgresql/tests/unit"
   "datus-clickhouse:datus-clickhouse/tests/unit"
