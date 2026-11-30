@@ -8,12 +8,8 @@
 name = "datus-db-adapters"
 version = "0.1.0"
 description = "Datus database adapters workspace (development only)"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.13"
 license = {file = "LICENSE"}
-
-[tool.uv]
-# Resolve the shared development environment for the Python version used by CI.
-environments = ["python_version == '3.12'"]
 
 [tool.uv.workspace]
 members = ["datus-sqlite", "datus-duckdb", "datus-athena", "datus-db-core", "datus-mysql", "datus-postgresql", "datus-sqlalchemy", "datus-starrocks", "datus-doris", "datus-snowflake", "datus-clickzetta", "datus-clickhouse", "datus-hive", "datus-redshift", "datus-spark", "datus-trino", "datus-greenplum", "datus-maxcompute", "datus-hologres", "datus-oracle", "datus-gaussdb", "datus-tidb", "datus-bigquery", "datus-dws", "datus-hana", "datus-databricks", "datus-mongodb"]

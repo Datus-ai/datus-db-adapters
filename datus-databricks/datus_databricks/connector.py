@@ -299,6 +299,7 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
         if not catalog or catalog.casefold() in _HIVE_CATALOGS:
             names = self._hive_objects(kind, catalog, schema)
             return [self._object_identifier(catalog, schema, name) for name in names]
+        # Unity Catalog distinguishes native metric views here. They support MEASURE(), not SELECT *.
         predicates = {
             "sample_view": "table_type = 'VIEW'",
             "metric_view": "table_type = 'METRIC_VIEW'",
@@ -346,7 +347,7 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
         columns: List[Dict[str, Any]] = []
         for _, row in frame.iterrows():
             name = str(row.iloc[0] or "").strip()
-            if not name or name.startswith("#"):
+            if not name or (name.startswith("#") and not row.iloc[1]):
                 break
             columns.append(
                 {

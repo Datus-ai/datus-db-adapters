@@ -43,18 +43,41 @@ TPCH_DATA = build_tpch_inserts(lambda t: f"`{t}`")
 __all__ = ["TPCH_DDL", "TPCH_DATA", "TPCH_TABLES", "ROW_COUNTS"]
 
 
-def environment_config(*, catalog=None, schema=None):
-    mode = os.environ.get("DATABRICKS_AUTH_MODE", "access_token")
+def environment_config(
+    *,
+    host=None,
+    warehouse_id=None,
+    http_path=None,
+    catalog=None,
+    schema=None,
+    auth_mode=None,
+    profile=None,
+    access_token=None,
+    client_id=None,
+    client_secret=None,
+):
+    mode = auth_mode or os.environ.get("DATABRICKS_AUTH_MODE", "access_token")
+    if not warehouse_id and not http_path:
+        warehouse_id = os.environ.get("DATABRICKS_WAREHOUSE_ID")
+        http_path = os.environ.get("DATABRICKS_HTTP_PATH")
+    if mode == "access_token":
+        access_token = access_token or os.environ.get("DATABRICKS_TOKEN")
+    elif mode == "oauth_profile":
+        profile = profile or os.environ.get("DATABRICKS_CONFIG_PROFILE")
+    elif mode == "oauth_m2m":
+        client_id = client_id or os.environ.get("DATABRICKS_CLIENT_ID")
+        client_secret = client_secret or os.environ.get("DATABRICKS_CLIENT_SECRET")
     return DatabricksConfig(
-        host=os.environ["DATABRICKS_HOST"],
-        warehouse_id=os.environ["DATABRICKS_WAREHOUSE_ID"],
+        host=host or os.environ["DATABRICKS_HOST"],
+        warehouse_id=warehouse_id,
+        http_path=http_path,
         catalog=catalog or os.environ["DATABRICKS_CATALOG"],
         schema=schema or os.environ.get("DATABRICKS_SCHEMA", "default"),
         auth_mode=mode,
-        access_token=os.environ.get("DATABRICKS_TOKEN") if mode == "access_token" else None,
-        profile=os.environ.get("DATABRICKS_CONFIG_PROFILE") if mode == "oauth_profile" else None,
-        client_id=os.environ.get("DATABRICKS_CLIENT_ID") if mode == "oauth_m2m" else None,
-        client_secret=os.environ.get("DATABRICKS_CLIENT_SECRET") if mode == "oauth_m2m" else None,
+        access_token=access_token,
+        profile=profile,
+        client_id=client_id,
+        client_secret=client_secret,
     )
 
 

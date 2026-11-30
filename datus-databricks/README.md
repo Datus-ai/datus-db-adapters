@@ -78,8 +78,11 @@ Generated statements go through `execute()`. The adapter classifies each stateme
 
 Each statement is sent to the SQL warehouse. Databricks applies the change when the statement succeeds.
 
-Schema discovery includes Unity Catalog metric views. Row sampling skips those views because their
-measures require an explicit aggregation. Ordinary views and materialized views support row sampling.
+The warehouse reports native metric views as `METRIC_VIEW` in `INFORMATION_SCHEMA.TABLES`.
+Discovery includes them in the view list with their `WITH METRICS LANGUAGE YAML` definitions.
+Automatic sampling skips them, including when a caller names the view explicitly. Query a measure
+with `MEASURE(measure_name)` and group by the desired dimensions. Ordinary views and materialized
+views support row sampling. [Query metric views](https://docs.databricks.com/aws/en/uc-semantics/metric-views/query)
 For `hive_metastore`, the adapter lists permanent tables and views using `SHOW TABLES` and `SHOW VIEWS`.
 On a warehouse without Unity Catalog, omit `catalog`. The adapter uses the
 session schema or your configured `schema`, and addresses tables as `schema.table`.
@@ -142,4 +145,7 @@ Use `DATABRICKS_TOKEN` for PAT, `DATABRICKS_CONFIG_PROFILE` for CLI OAuth, or
 Run `python -m pytest tests/integration -m integration`. The identity needs warehouse use
 and permission to create a temporary schema inside the catalog selected by `DATABRICKS_CATALOG`. The tests remove
 their schema after completion. To keep sample data in your own schema, run
-`python scripts/init_tpch_data.py --schema <test_schema>`.
+`python scripts/init_tpch_data.py --schema <test_schema>`. Use `--host`, `--warehouse-id` or
+`--http-path`, and `--catalog` to override the environment for one run. For CLI OAuth, add
+`--auth-mode oauth_profile --profile <profile>`. For M2M, use `--auth-mode oauth_m2m --client-id <id>`
+with `DATABRICKS_CLIENT_SECRET`. Run the script with `--help` for all options.

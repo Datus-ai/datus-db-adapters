@@ -136,6 +136,12 @@ def test_credentials_and_timeout_reach_dbapi(monkeypatch, profile_file, mode, ti
         raise RuntimeError("DBAPI boundary")
 
     monkeypatch.setattr(sql, "connect", stop_connection)
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    disposed = []
+    record_disposal = disposed.append
+    event.listen(Engine, "engine_disposed", record_disposal)
     conn = DatabricksConnector(_oauth_config(**kwargs))
     try:
         with pytest.raises((RuntimeError, DatusDbException)) as error:
@@ -143,13 +149,21 @@ def test_credentials_and_timeout_reach_dbapi(monkeypatch, profile_file, mode, ti
             with conn._ensure_engine().connect():
                 pytest.fail("driver should have stopped the connection")
         assert "DBAPI boundary" in str(error.value.__cause__ or error.value)
+        if catalog and schema:
+            assert conn.engine is not None and not disposed
+        else:
+            assert conn.engine is None and len(disposed) == 1
         if mode == "oauth_m2m":
             sdk_factory.assert_called_once_with(
                 host=sdk.host, auth_type="oauth-m2m", client_id="test-app", client_secret="fixture-secret"
             )
             assert "fixture-secret" not in repr(conn.to_dict())
     finally:
-        conn.close()
+        try:
+            conn.close()
+        finally:
+            event.remove(Engine, "engine_disposed", record_disposal)
+    assert conn.engine is None and len(disposed) == 1
 
 
 def test_names_and_quoting(connector):
@@ -410,9 +424,9 @@ def test_schema_learning_returns_ddl_and_sample_rows(connector, monkeypatch, cat
         if sql.startswith("DESCRIBE"):
             return pd.DataFrame(
                 {
-                    "col_name": ["id", "event_date", "# Partition Information", "event_date"],
-                    "data_type": ["bigint", "date", "", "date"],
-                    "comment": ["", "", "", ""],
+                    "col_name": ["#tag", "id", "event_date", "# Partition Information", "event_date"],
+                    "data_type": ["string", "bigint", "date", "", "date"],
+                    "comment": ["", "", "", "", ""],
                 }
             )
         raise AssertionError(sql)
@@ -422,7 +436,7 @@ def test_schema_learning_returns_ddl_and_sample_rows(connector, monkeypatch, cat
     assert connector.get_tables() == ["main.analytics.orders"]
     assert connector.get_views() == ["main.analytics.customer_view", "main.analytics.revenue"]
     assert connector.get_materialized_views() == ["main.analytics.daily_mv"]
-    assert [col["name"] for col in connector.get_schema(table_name="orders")] == ["id", "event_date"]
+    assert [col["name"] for col in connector.get_schema(table_name="orders")] == ["#tag", "id", "event_date"]
     assert connector.get_materialized_views_with_ddl()[0]["table_type"] == "mv"
 
     definitions = connector.get_tables_with_ddl(tables=["orders"])

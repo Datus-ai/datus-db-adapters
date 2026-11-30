@@ -41,6 +41,27 @@ def test_namespace_isolation_and_qualified_metadata(connector, config):
         view = connector.identifier(catalog_name=config.catalog, database_name=b, table_name="orders_view")
         assert view in connector.get_views(database_name=b)
         assert view not in connector.get_tables(database_name=b)
+        metric = f"{ns}.order_metrics"
+        execute(f"""CREATE VIEW {metric} WITH METRICS LANGUAGE YAML AS $$
+version: 1.1
+source: '{ns}.orders'
+dimensions:
+  - name: partition_key
+    expr: part
+measures:
+  - name: order_count
+    expr: COUNT(*)
+$$""")
+        views = {v["table_name"]: v for v in connector.get_views_with_ddl(database_name=b)}
+        assert set(views) == {"orders_view", "order_metrics"}
+        assert "WITH METRICS LANGUAGE YAML" in " ".join(views["order_metrics"]["definition"].upper().split())
+        assert not connector.get_sample_rows(tables=[metric])
+        for kind in ("view", "full"):
+            expected = {"orders_view"} if kind == "view" else {"orders", "orders_view"}
+            assert {r["table_name"] for r in connector.get_sample_rows(database_name=b, table_type=kind)} == expected
+        assert execute(f"SELECT partition_key, MEASURE(order_count) AS n FROM {metric} GROUP BY partition_key") == [
+            {"partition_key": 1, "n": 1}
+        ]
         execute(f"USE CATALOG {q(config.catalog)}")
         execute(f"USE SCHEMA {q(b)}")
         assert execute("SELECT current_catalog() AS c, current_schema() AS s") == [{"c": config.catalog, "s": b}]

@@ -1,6 +1,6 @@
 ---
 name: db-databricks-sql
-description: Generate Databricks SQL Warehouse queries with catalog-aware identifiers, window filters, and Delta Lake writes.
+description: Generate Databricks SQL Warehouse queries with catalog-aware identifiers, native metric views, window filters, and Delta Lake writes.
 ---
 
 # Databricks SQL Warehouse
@@ -12,6 +12,19 @@ Use table and column names from metadata. A relation can be `catalog.schema.tabl
 Quote each identifier component separately with backticks, as in `` `sales-prod`.`reporting`.`orders` ``. Double an embedded backtick inside a delimited identifier. Use single quotes for string values. Preserve a metadata-provided catalog, including `hive_metastore` for legacy tables.
 
 Prefer a qualified relation when several tool calls must address the same table. On a warehouse without Unity Catalog, use the two-part `schema.table` name from metadata and change schemas with `USE SCHEMA`. On Unity Catalog, issue `` USE CATALOG `sales-prod` `` first and `` USE SCHEMA `reporting` `` second when the task requests both changes. Changing catalogs resets the current schema. [Databricks identifiers](https://docs.databricks.com/aws/en/sql/language-manual/sql-ref-identifiers) · [USE CATALOG](https://docs.databricks.com/aws/en/sql/language-manual/sql-ref-syntax-ddl-use-catalog)
+
+## Query a Unity Catalog metric view
+
+A discovered view whose DDL contains `WITH METRICS LANGUAGE YAML` defines dimensions and measures. Read the YAML in its definition (or run `SHOW CREATE TABLE` on its qualified name) to find the exact names and aggregation grain. Query the native view directly with `execute_sql`. Use dimensions in filters and grouping, and wrap each named measure in `MEASURE(...)`. List fields explicitly even when previewing rows. Databricks rejects `SELECT *` on a metric view.
+
+```sql
+SELECT order_status, MEASURE(total_revenue) AS revenue
+FROM sales.reporting.order_metrics
+GROUP BY order_status
+ORDER BY order_status
+```
+
+Use `SELECT MEASURE(total_revenue) FROM sales.reporting.order_metrics` for a single total across all rows. [Query metric views](https://docs.databricks.com/aws/en/uc-semantics/metric-views/query)
 
 ## Filter window results
 
