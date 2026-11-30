@@ -19,6 +19,18 @@ _UNSET = object()
 
 
 class BaseSqlConnector(ABC):
+    supports_streaming_read = False
+    supports_query_timeout_override = False
+
+    def iter_query_batches(self, sql: str, batch_size: int = 5000):
+        """Yield Arrow tables without materializing the full query result.
+
+        Yield an empty table carrying column names for an empty result. Schemas
+        may promote null types between batches. Consumers must close the
+        iterator on early exit to release its database connection.
+        """
+        raise NotImplementedError("This adapter does not support streaming query reads")
+
     def __new__(cls, *args, **kwargs):
         instance = super().__new__(cls)
         # ContextVar: works with both threading and asyncio (per-task isolation).
@@ -215,7 +227,10 @@ class BaseSqlConnector(ABC):
         catalog_name: str = "",
         database_name: str = "",
         schema_name: str = "",
+        *,
+        query_timeout_seconds: int | None = None,
     ) -> ExecuteSQLResult:
+        """Execute one query, optionally overriding its deadline on supporting connectors."""
         raise NotImplementedError()
 
     def execute_explain(

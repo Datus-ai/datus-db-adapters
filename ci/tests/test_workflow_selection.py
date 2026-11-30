@@ -1,5 +1,8 @@
+import re
 import tomllib
 from pathlib import Path
+
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "test.yml"
@@ -16,6 +19,64 @@ def test_publish_workflow_offers_every_workspace_package() -> None:
     workspace_packages = set(workspace["tool"]["uv"]["workspace"]["members"])
 
     assert published_packages == workspace_packages
+
+
+def test_publish_workflow_defaults_open_source_adapter_checkboxes_to_off() -> None:
+    source = PUBLISH_WORKFLOW.read_text(encoding="utf-8")
+    checkboxes = dict(re.findall(r"^      (datus-[a-z0-9-]+):\n((?: {8}.*\n)+)", source, re.MULTILINE))
+
+    assert set(checkboxes) == {
+        "datus-clickhouse",
+        "datus-doris",
+        "datus-duckdb",
+        "datus-gaussdb",
+        "datus-greenplum",
+        "datus-hive",
+        "datus-mysql",
+        "datus-postgresql",
+        "datus-spark",
+        "datus-sqlite",
+        "datus-starrocks",
+        "datus-tidb",
+        "datus-trino",
+    }
+    assert all(
+        "        type: boolean\n" in block and "        default: false\n" in block for block in checkboxes.values()
+    )
+
+
+def test_publish_workflow_isolates_build_from_release_credentials() -> None:
+    workflow = yaml.safe_load(PUBLISH_WORKFLOW.read_text(encoding="utf-8"))
+    prepare = workflow["jobs"]["prepare"]
+    publish = workflow["jobs"]["publish"]
+    permissions = prepare.get("permissions", workflow.get("permissions"))
+
+    assert permissions == "read-all" or (
+        isinstance(permissions, dict) and set(permissions.values()) <= {"read", "none"}
+    )
+    assert any(step.get("with", {}).get("persist-credentials") is False for step in prepare["steps"])
+    assert any("ci.publish_package_release prepare " in step.get("run", "") for step in prepare["steps"])
+    assert any(step.get("uses", "").startswith("actions/upload-artifact@") for step in prepare["steps"])
+    assert "secrets." not in yaml.safe_dump(prepare)
+    assert publish["needs"] == "prepare"
+    assert any(step.get("uses", "").startswith("actions/download-artifact@") for step in publish["steps"])
+    assert any(
+        "ci.publish_package_release publish " in step.get("run", "")
+        and step.get("env", {}).get("PYPI_API_TOKEN") == "${{ secrets.PYPI_API_TOKEN }}"
+        for step in publish["steps"]
+    )
+
+
+def test_publish_workflow_builds_mongodb_manylinux_artifacts_before_handoff() -> None:
+    workflow = yaml.safe_load(PUBLISH_WORKFLOW.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["prepare"]["steps"]
+    native_build = next(step for step in steps if step.get("uses") == "PyO3/maturin-action@v1")
+    artifact_upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+
+    assert native_build["with"]["manylinux"] == "2_28"
+    assert "--sdist" in native_build["with"]["args"]
+    assert "--auditwheel repair" in native_build["with"]["args"]
+    assert steps.index(native_build) < steps.index(artifact_upload)
 
 
 def test_aggregate_gate_requires_selected_jobs_to_succeed() -> None:

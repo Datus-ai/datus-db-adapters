@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, override
 from pandas import DataFrame
 from pyarrow import Table
 from sqlalchemy import create_engine, inspect, text
-from sqlalchemy.engine import URL, Engine, ExceptionContext, Inspector, make_url
+from sqlalchemy.engine import URL, Connection, Engine, ExceptionContext, Inspector, make_url
 from sqlalchemy.exc import (
     DatabaseError,
     DataError,
@@ -43,6 +43,26 @@ logger = get_logger(__name__)
 
 _SQL_PREVIEW_CHARS = 50
 _INITIAL_CREDENTIAL_VERSION = object()
+
+
+@contextmanager
+def temporary_query_setting(conn: Connection, apply_sql: str, restore_sql: str) -> Iterator[None]:
+    """Restore a session setting before the physical connection returns to its pool."""
+    query_failed = False
+    try:
+        conn.exec_driver_sql(apply_sql).close()
+        yield
+    except BaseException:
+        query_failed = True
+        raise
+    finally:
+        if not conn.invalidated:
+            try:
+                conn.exec_driver_sql(restore_sql).close()
+            except Exception as exc:
+                conn.invalidate(exc)
+                if not query_failed:
+                    raise
 
 
 def _safe_connect_error(exc: Exception, parameters: dict) -> Exception:
@@ -81,6 +101,9 @@ def _log_sql_exception(event: str, sql: str, exc: Exception) -> None:
         driver_error = driver_error.replace(statement, "<sql>")
     if normalized_sql and normalized_sql != statement:
         driver_error = driver_error.replace(normalized_sql, "<sql>")
+    encoded_error = driver_error.encode("utf-8", errors="replace")
+    if len(encoded_error) > 2048:
+        driver_error = encoded_error[:2032].decode("utf-8", errors="ignore") + " [truncated]"
     safe_exception = RuntimeError(driver_error)
     logger.error(
         "%s; sql_preview=%r; sql_chars=%d; error_type=%s; error=%s",
@@ -105,6 +128,67 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
     with no_parameters=True to preserve literal colons and percent signs without
     SQLAlchemy bind parsing or DBAPI interpolation of an empty parameter set.
     """
+
+    @property
+    def supports_streaming_read(self) -> bool:
+        dialect = self._ensure_engine().dialect
+        # SQLite evaluates locally; Oracle cursors are already server cursors.
+        # Other drivers must explicitly support SQLAlchemy's unbuffered mode.
+        return dialect.name in {"sqlite", "oracle"} or bool(dialect.supports_server_side_cursors)
+
+    def iter_query_batches(self, sql: str, batch_size: int = 5000):
+        """Stream Arrow tables, keeping the connection until exhaustion/close.
+
+        A batch can infer a null type for an entirely-null column; consumers
+        must reconcile batch schemas before publishing a typed output file.
+        """
+        import pyarrow as pa
+
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer")
+        if parse_sql_type(sql, self.dialect) not in (SQLType.SELECT, SQLType.METADATA_SHOW):
+            raise ValueError("Only read-only queries can be streamed")
+        if not self.supports_streaming_read:
+            raise NotImplementedError("This SQLAlchemy driver does not provide bounded streaming reads")
+        try:
+            with self._conn() as conn:
+                result = conn.exec_driver_sql(
+                    sql, execution_options={"no_parameters": True, "stream_results": True, "max_row_buffer": batch_size}
+                )
+                complete = False
+                try:
+                    columns = list(result.keys())
+                    if len(set(columns)) != len(columns):
+                        raise ValueError("Query output columns must have unique names; add explicit aliases")
+                    emitted = False
+                    while rows := result.fetchmany(batch_size):
+                        emitted = True
+                        yield pa.Table.from_arrays(
+                            [pa.array([row[index] for row in rows]) for index in range(len(columns))], names=columns
+                        )
+                    complete = True
+                    if not emitted:
+                        yield pa.table({column: pa.array([], type=pa.null()) for column in columns})
+                finally:
+                    if complete:
+                        result.close()
+                    else:
+                        # Closing an active MySQL SSCursor drains every unread
+                        # row. Drop its transport first on limits/cancellation
+                        # so aborting a bounded read never consumes the rest.
+                        conn.invalidate()
+                        driver_result = getattr(result.cursor, "_result", None)
+                        if type(driver_result).__module__.startswith("pymysql."):
+                            # PyMySQL's result destructor otherwise drains the
+                            # already-closed socket and emits unraisable errors.
+                            driver_result.unbuffered_active = False
+                            driver_result.connection = None
+                        try:
+                            result.close()
+                        except Exception:
+                            pass  # The cursor's transport is already closed.
+        except Exception as exc:
+            raise self._handle_exception(exc, sql, "streaming query") from exc
 
     def __init__(self, connection_string: str, dialect: str = "", timeout_seconds: int = 30):
         """
@@ -441,11 +525,21 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         catalog_name: str = "",
         database_name: str = "",
         schema_name: str = "",
+        *,
+        query_timeout_seconds: int | None = None,
     ) -> ExecuteSQLResult:
         """Execute SELECT query."""
         try:
+            options = {}
+            if query_timeout_seconds is not None:
+                from datus_db_core.query_timeout import validate_query_timeout
+
+                validate_query_timeout(query_timeout_seconds)
+                if not self.supports_query_timeout_override:
+                    raise ValueError(f"{self.dialect} does not support a per-query timeout override")
+                options["query_timeout_seconds"] = query_timeout_seconds
             result = self._execute_query(
-                sql, catalog_name=catalog_name, database_name=database_name, schema_name=schema_name
+                sql, catalog_name=catalog_name, database_name=database_name, schema_name=schema_name, **options
             )
             row_count = len(result)
 
@@ -470,10 +564,21 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
             return ExecuteSQLResult(success=False, error=str(ex), sql_query=sql)
 
     def _execute_query(
-        self, sql: str, catalog_name: str = "", database_name: str = "", schema_name: str = ""
+        self,
+        sql: str,
+        catalog_name: str = "",
+        database_name: str = "",
+        schema_name: str = "",
+        *,
+        query_timeout_seconds: int | None = None,
     ) -> List[Dict[str, Any]]:
         """Internal query execution returning list of dicts."""
-        if parse_sql_type(sql, self.dialect) in (
+        if query_timeout_seconds is not None:
+            from datus_db_core.query_timeout import validate_select_query_for_timeout
+
+            validate_select_query_for_timeout(sql, self.dialect)
+        sql_type = parse_sql_type(sql, self.dialect)
+        if sql_type in (
             SQLType.INSERT,
             SQLType.UPDATE,
             SQLType.DELETE,
@@ -488,13 +593,23 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
 
         try:
             with self._conn(catalog_name=catalog_name, database_name=database_name, schema_name=schema_name) as conn:
-                result = conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
-                rows = result.fetchall()
+                scope = (
+                    nullcontext()
+                    if query_timeout_seconds is None
+                    else self._query_timeout_scope(conn, query_timeout_seconds)
+                )
+                with scope:
+                    result = conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
+                    rows = result.fetchall()
                 return [row._asdict() for row in rows]
         except DatusDbException:
             raise
         except Exception as e:
             raise self._handle_exception(e, sql, "query") from e
+
+    def _query_timeout_scope(self, conn: Connection, seconds: int):
+        """Apply a query deadline after checkout and only while executing the SELECT."""
+        raise NotImplementedError(f"{self.dialect} does not support a per-query timeout override")
 
     @override
     def execute_insert(
