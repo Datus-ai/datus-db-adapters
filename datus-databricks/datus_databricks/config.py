@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
-AuthMode = Literal["oauth_profile", "access_token"]
+AuthMode = Literal["oauth_profile", "access_token", "oauth_m2m"]
 
 
 class DatabricksConfig(BaseModel):
@@ -18,25 +18,35 @@ class DatabricksConfig(BaseModel):
     names a Databricks CLI profile whose token cache lives outside this package.
     """
 
-    model_config = ConfigDict(extra="forbid", populate_by_name=True, serialize_by_alias=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, serialize_by_alias=True, hide_input_in_errors=True)
 
     host: str = Field(..., description="Workspace hostname, without a scheme")
     warehouse_id: Optional[str] = Field(default=None, description="SQL warehouse id")
     http_path: Optional[str] = Field(default=None, description="SQL warehouse HTTP path")
-    catalog: str = Field(..., description="Unity Catalog catalog (Datus catalog)")
-    schema_name: str = Field(
-        ...,
+    catalog: Optional[str] = Field(
+        default=None, description="Initial catalog; defaults to the warehouse session catalog"
+    )
+    schema_name: Optional[str] = Field(
+        default=None,
         alias="schema",
-        description="Unity Catalog schema (Datus database)",
+        description="Initial schema (Datus database); defaults to the warehouse session schema",
     )
     auth_mode: AuthMode = Field(
         default="oauth_profile",
-        description="oauth_profile uses a Databricks CLI profile; access_token uses a personal access token",
+        description="Use a CLI profile, personal access token, or OAuth service principal",
     )
     profile: Optional[str] = Field(default=None, description="Databricks CLI profile name")
     access_token: Optional[SecretStr] = Field(
         default=None,
+        min_length=1,
         description="Databricks personal access token",
+        json_schema_extra={"input_type": "password"},
+    )
+    client_id: Optional[str] = Field(default=None, description="OAuth service principal application ID")
+    client_secret: Optional[SecretStr] = Field(
+        default=None,
+        min_length=1,
+        description="OAuth service principal secret",
         json_schema_extra={"input_type": "password"},
     )
     timeout_seconds: int = Field(default=120, gt=0, description="Datus operation timeout in seconds")
@@ -48,7 +58,7 @@ class DatabricksConfig(BaseModel):
             return value
         normalized = dict(value)
         database = normalized.pop("database", None)
-        if database is not None:
+        if database is not None and str(database).strip():
             normalized["schema"] = database
         return normalized
 
@@ -66,7 +76,7 @@ class DatabricksConfig(BaseModel):
             raise ValueError("host must not be empty")
         return text
 
-    @field_validator("catalog", "schema_name", "warehouse_id", "http_path", "profile", mode="before")
+    @field_validator("catalog", "schema_name", "warehouse_id", "http_path", "profile", "client_id", mode="before")
     @classmethod
     def normalize_optional_strings(cls, value):
         if value is None:
@@ -76,10 +86,6 @@ class DatabricksConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_target_and_auth(self):
-        if not self.catalog:
-            raise ValueError("catalog must not be empty")
-        if not self.schema_name:
-            raise ValueError("schema must not be empty")
         self._validate_warehouse()
         self._validate_auth()
         return self
@@ -94,6 +100,14 @@ class DatabricksConfig(BaseModel):
             raise ValueError("warehouse_id or http_path is required")
 
     def _validate_auth(self) -> None:
+        if self.auth_mode == "oauth_m2m":
+            if not self.client_id or not self.client_secret:
+                raise ValueError("client_id and client_secret are required for oauth_m2m")
+            if self.profile or self.access_token:
+                raise ValueError("profile and access_token cannot be used with oauth_m2m")
+            return
+        if self.client_id or self.client_secret:
+            raise ValueError("client_id and client_secret require oauth_m2m")
         if self.auth_mode == "oauth_profile":
             if not self.profile:
                 raise ValueError("profile is required when auth_mode is oauth_profile")

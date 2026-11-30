@@ -8,8 +8,6 @@ def test_config_defaults():
     config = DatabricksConfig(
         host=" https://adb-1.19.azuredatabricks.net:443/ ",
         warehouse_id=" abc ",
-        catalog=" main ",
-        schema=" analytics ",
         profile=" dev ",
     )
 
@@ -17,27 +15,30 @@ def test_config_defaults():
         "host": "adb-1.19.azuredatabricks.net",
         "warehouse_id": "abc",
         "http_path": None,
-        "catalog": "main",
-        "schema": "analytics",
+        "catalog": None,
+        "schema": None,
         "auth_mode": "oauth_profile",
         "profile": "dev",
         "access_token": None,
+        "client_id": None,
+        "client_secret": None,
         "timeout_seconds": 120,
     }
     assert config.resolved_http_path() == "/sql/1.0/warehouses/abc"
 
 
-def test_database_alias_overrides_schema():
+@pytest.mark.parametrize("database,expected", [(" request_schema ", "request_schema"), (" ", "original")])
+def test_database_alias_overrides_schema(database, expected):
     config = DatabricksConfig(
         host="adb-1.azuredatabricks.net",
         warehouse_id="abc",
-        catalog="main",
-        schema="original",
-        database="request_schema",
+        catalog=" main ",
+        schema=" original ",
+        database=database,
         profile="dev",
     )
 
-    assert config.schema_name == "request_schema"
+    assert (config.catalog, config.schema_name) == ("main", expected)
 
 
 @pytest.mark.parametrize(
@@ -48,8 +49,6 @@ def test_database_alias_overrides_schema():
             {"host": "adb", "catalog": "main", "schema": "analytics", "profile": "dev"},
             "warehouse_id or http_path",
         ),
-        ({"host": "adb", "warehouse_id": "abc", "schema": "analytics", "profile": "dev"}, "catalog"),
-        ({"host": "adb", "warehouse_id": "abc", "catalog": "main", "profile": "dev"}, "schema"),
         (
             {"host": "adb", "warehouse_id": "abc", "catalog": "main", "schema": "analytics"},
             "profile is required",
@@ -123,6 +122,23 @@ def test_database_alias_overrides_schema():
 def test_config_rejects_invalid_values(kwargs, match):
     with pytest.raises(ValidationError, match=match):
         DatabricksConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"client_id": "app"},
+        {"client_secret": "fixture-secret"},
+        {"client_id": "app", "client_secret": "fixture-secret", "profile": "user"},
+        {"client_id": "app", "client_secret": "fixture-secret", "access_token": "fixture-pat"},
+    ],
+)
+def test_m2m_credentials_are_exclusive(fields):
+    with pytest.raises(ValidationError, match="oauth_m2m") as error:
+        DatabricksConfig(
+            host="workspace", warehouse_id="wh", catalog="main", schema="public", auth_mode="oauth_m2m", **fields
+        )
+    assert "fixture-secret" not in str(error.value)
 
 
 def test_access_token_is_secret():

@@ -262,6 +262,7 @@ def test_integration_target_manifest_covers_runner_targets() -> None:
         "inceptor",
         "maxcompute",
         "dws",
+        "databricks",
         "snowflake",
     }
     assert {name for name, target in targets.items() if target.enabled} == COMPOSE_TARGETS | {
@@ -276,6 +277,7 @@ def test_integration_target_manifest_covers_runner_targets() -> None:
         "dws",
         "aurora-mysql",
         "aurora-postgresql",
+        "databricks",
         "snowflake",
     }
 
