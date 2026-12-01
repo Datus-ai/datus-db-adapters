@@ -46,6 +46,10 @@ class TrinoConnector(SQLAlchemyConnector, CatalogSupportMixin, MigrationTargetMi
             config: TrinoConfig object or dict with configuration
         """
         if isinstance(config, dict):
+            config = dict(config)
+            # An execution context can select a different schema from the profile default.
+            if schema := config.pop("schema", None):
+                config["schema_name"] = schema
             config = TrinoConfig(**config)
         elif not isinstance(config, TrinoConfig):
             raise TypeError(f"config must be TrinoConfig or dict, got {type(config)}")
@@ -68,7 +72,6 @@ class TrinoConnector(SQLAlchemyConnector, CatalogSupportMixin, MigrationTargetMi
         self.dialect = TRINO_DIALECT
         self._default_catalog = config.catalog
         self._default_schema = config.schema_name
-        self._default_database = config.schema_name  # In Trino, schemas map to databases
         connect_args = {
             "request_timeout": config.timeout_seconds,
             "max_attempts": 1,

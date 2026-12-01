@@ -5,6 +5,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import create_engine
 
 from datus_db_core import CatalogSupportMixin
@@ -35,7 +36,14 @@ def test_connector_initialization_with_config_object():
 
 
 @pytest.mark.acceptance
-def test_connector_initialization_with_dict():
+@pytest.mark.parametrize(
+    ("route", "schema"),
+    [
+        ({}, "analytics"),
+        ({"schema": "sales"}, "sales"),
+    ],
+)
+def test_connector_initialization_with_dict(route, schema):
     """Test connector initialization with dict config."""
     config_dict = {
         "host": "192.168.1.100",
@@ -44,6 +52,7 @@ def test_connector_initialization_with_dict():
         "password": "secret",
         "catalog": "iceberg",
         "schema_name": "analytics",
+        **route,
     }
 
     with patch("datus_sqlalchemy.SQLAlchemyConnector.__init__", return_value=None):
@@ -51,8 +60,16 @@ def test_connector_initialization_with_dict():
 
         assert isinstance(connector.trino_config, TrinoConfig)
         assert connector.catalog_name == "iceberg"
-        assert connector.schema_name == "analytics"
+        assert connector.schema_name == schema
+        assert connector.database_name == ""
         assert connector.dialect == "trino"
+
+
+@pytest.mark.parametrize("route", [{}, {"schema": "sales"}, {"schema": "finance"}])
+def test_connector_rejects_database_as_a_schema_route(route):
+    with pytest.raises(ValidationError) as error:
+        TrinoConnector({"username": "tester", "database": "sales", **route})
+    assert [(item["loc"], item["type"]) for item in error.value.errors()] == [(("database",), "extra_forbidden")]
 
 
 def test_connector_initialization_invalid_type():

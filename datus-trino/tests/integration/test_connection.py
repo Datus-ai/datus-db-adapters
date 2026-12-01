@@ -22,9 +22,14 @@ def test_connection_with_config_object(config: TrinoConfig):
 @pytest.mark.acceptance
 def test_connection_with_dict(config: TrinoConfig):
     """Dictionary construction preserves the selected endpoint and TLS policy."""
-    conn = TrinoConnector(config.model_dump())
+    conn = TrinoConnector(
+        {**config.model_dump(), "schema_name": "ignored_profile_default", "schema": config.schema_name}
+    )
     try:
         assert conn.test_connection()
+        result = conn.execute_query("SELECT current_catalog AS c, current_schema AS s", result_format="list")
+        assert result.success, result.error
+        assert result.sql_return == [{"c": config.catalog, "s": config.schema_name}]
     finally:
         conn.close()
 

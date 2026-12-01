@@ -34,7 +34,7 @@ def resolve_trino_context(db_config, uri: str) -> tuple[str, str, str, str]:
     extra = getattr(db_config, "extra", None) or {}
     catalog = unquote_plus(parts[0]) or db_config.catalog or "hive"
     schema = unquote_plus(parts[1]) if len(parts) == 2 else extra.get("schema_name", "default")
-    return "trino", catalog, schema, schema
+    return "trino", catalog, "", schema
 
 
 def parse_trino_identifier(value: str) -> dict[str, str]:
