@@ -11,5 +11,6 @@ class MSSQLConfig(BaseModel):
     database: str = Field(default="master", min_length=1)
     schema_name: str = Field(default="dbo", alias="schema", min_length=1)
     trust_server_certificate: bool = False
+    hostname_in_certificate: str | None = Field(default=None, min_length=1, pattern=r"^[^\s;,{}\\\x00]+$")
     timeout_seconds: int = Field(default=30, gt=0, le=2**31 - 1)
     query_timeout_seconds: int | None = Field(default=None, gt=0, le=2**31 - 1)

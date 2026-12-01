@@ -33,6 +33,14 @@ def parse_identifier(value):
 
 
 def connection_url(config):
+    options = {
+        "driver": DRIVER,
+        "Encrypt": "yes",
+        "TrustServerCertificate": "yes" if getattr(config, "trust_server_certificate", False) else "no",
+    }
+    certificate_host = getattr(config, "hostname_in_certificate", None)
+    if certificate_host is not None:
+        options["HostnameInCertificate"] = certificate_host
     return URL.create(
         "mssql+pyodbc",
         username=config.username,
@@ -40,11 +48,7 @@ def connection_url(config):
         host=config.host,
         port=config.port or 1433,
         database=config.database or "master",
-        query={
-            "driver": DRIVER,
-            "Encrypt": "yes",
-            "TrustServerCertificate": "yes" if getattr(config, "trust_server_certificate", False) else "no",
-        },
+        query=options,
     )
 
 

@@ -16,6 +16,7 @@ def isolated_database():
         port=os.environ.get("MSSQL_PORT", 1433),
         username=os.environ.get("MSSQL_USER", "sa"),
         password=os.environ["MSSQL_PASSWORD"],
+        hostname_in_certificate=os.environ.get("MSSQL_HOSTNAME_IN_CERTIFICATE"),
         trust_server_certificate=os.environ.get("MSSQL_TRUST_SERVER_CERTIFICATE", "false"),
     )
     name = "adapter_" + uuid.uuid4().hex

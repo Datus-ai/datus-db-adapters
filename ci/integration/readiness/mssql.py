@@ -13,6 +13,7 @@ require_connection(
             "username": os.environ["MSSQL_USER"],
             "password": os.environ["MSSQL_PASSWORD"],
             "trust_server_certificate": os.environ["MSSQL_TRUST_SERVER_CERTIFICATE"],
+            "hostname_in_certificate": os.environ.get("MSSQL_HOSTNAME_IN_CERTIFICATE"),
             "timeout_seconds": 5,
         }
     ),

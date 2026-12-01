@@ -41,17 +41,21 @@ def run(adapter: str) -> None:
                 f"DATUS_TEST_{prefix}_DATABASE": "test",
             }
         )
+        client_python = ["python"]
         if adapter == "mssql":
-            # ODBC uses OpenSSL's trust store. Only the client process trusts
-            # this run's CA and the leaf certificate names localhost.
+            # Linux ODBC may connect to the machine's network address for
+            # localhost. Dial the published loopback address and verify the DNS SAN.
             env.update(
                 MSSQL_USER="sa",
                 MSSQL_PASSWORD="Datus-Testkit_2022",
                 DATUS_TEST_MSSQL_PASSWORD="Datus-Testkit_2022",
                 MSSQL_HOST_PORT="0",
+                MSSQL_HOST="127.0.0.1",
+                MSSQL_HOSTNAME_IN_CERTIFICATE="localhost",
                 MSSQL_TRUST_SERVER_CERTIFICATE="false",
-                SSL_CERT_FILE=f"{directory}/ca.crt",
             )
+            # uv needs its normal CA bundle to resolve packages before starting Python.
+            client_python = ["env", f"SSL_CERT_FILE={directory}/ca.crt", "python"]
         elif adapter == "mysql":
             env["DATUS_TEST_MYSQL_ROOT_PASSWORD"] = "test_password"
             env["MYSQL_SSL_CA"] = f"{directory}/ca.crt"
@@ -116,7 +120,15 @@ def run(adapter: str) -> None:
                 plain = command([*compose, "port", service, "8080"], capture_output=True, text=True).stdout.strip()
                 env["TRINO_PLAIN_PORT"] = plain.rsplit(":", 1)[1]
             command(
-                ["uv", "run", "--package", f"datus-{adapter}", "python", "-m", f"ci.integration.readiness.{adapter}"]
+                [
+                    "uv",
+                    "run",
+                    "--package",
+                    f"datus-{adapter}",
+                    *client_python,
+                    "-m",
+                    f"ci.integration.readiness.{adapter}",
+                ]
             )
             command(
                 [
@@ -126,7 +138,7 @@ def run(adapter: str) -> None:
                     f"datus-{adapter}",
                     "--with",
                     "pytest",
-                    "python",
+                    *client_python,
                     "-m",
                     "pytest",
                     f"datus-{adapter}/tests/integration",

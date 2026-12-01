@@ -8,12 +8,14 @@ def test_untrusted_dev_certificate(config):
     from datus_mssql import MSSQLConnector
 
     settings = {"trust_server_certificate": False}
+    expected_error = "(?i)certificate|SSL Provider"
     if not config.trust_server_certificate:
-        # The TLS fixture presents a trusted certificate for localhost only.
-        settings["host"] = "127.0.0.1"
+        # Reach the same server with the same CA, but expect the wrong certificate name.
+        settings["hostname_in_certificate"] = "wrong-host.invalid"
+        expected_error = "(?i)name.*(mismatch|does not match)|principal name is incorrect"
     db = MSSQLConnector(config.model_copy(update=settings))
     try:
-        with pytest.raises(DatusDbException, match="(?i)certificate|SSL Provider"):
+        with pytest.raises(DatusDbException, match=expected_error):
             db.test_connection()
     finally:
         db.close()

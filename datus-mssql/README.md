@@ -3,7 +3,9 @@
 Install Microsoft ODBC Driver 18 for SQL Server on the client, then install
 `datus-mssql`. Use `type: mssql` (alias `sqlserver`), a TCP host and port,
 SQL login, password and database. Qualify tables with their schema in SQL.
-Encryption and server certificate validation are enabled by default. The testkit
+Encryption and server certificate validation are enabled by default. If the TCP
+address differs from the name on the server certificate, set
+`hostname_in_certificate` to the expected certificate name. The testkit
 Developer container uses a self-signed certificate and explicitly opts into
 `trust_server_certificate: true` for that connection.
 

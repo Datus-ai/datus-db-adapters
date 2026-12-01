@@ -9,13 +9,18 @@ from datus_mssql import MSSQLConfig, MSSQLConnector, register
 from datus_mssql.handlers import build_uri, parse_identifier
 
 
-def test_driver_defaults_and_braced_password():
-    config = MSSQLConfig(host="localhost", username="reader", password="test;}value")
+@pytest.mark.parametrize("certificate_host", [None, "localhost"])
+def test_driver_defaults_and_braced_password(certificate_host):
+    settings = {"hostname_in_certificate": certificate_host} if certificate_host else {}
+    config = MSSQLConfig(host="127.0.0.1", username="reader", password="test;}value", **settings)
     db = MSSQLConnector(config)
     engine = db._ensure_engine()
     params, _ = engine.dialect.create_connect_args(engine.url)
     assert "PWD={test;}}value}" in params[0]
     assert "Encrypt=yes" in params[0] and "TrustServerCertificate=no" in params[0]
+    assert "Server=127.0.0.1,1433" in params[0]
+    certificate_options = [item for item in params[0].split(";") if item.startswith("HostnameInCertificate=")]
+    assert certificate_options == (["HostnameInCertificate=localhost"] if certificate_host else [])
     assert "test;" not in build_uri(config)
     assert db.database_name == "master" and db.schema_name == "dbo"
     db.close()
@@ -28,6 +33,7 @@ def test_driver_defaults_and_braced_password():
         {"timeout_seconds": 0},
         {"query_timeout_seconds": False},
         {"host": "host;UID=other"},
+        {"hostname_in_certificate": "localhost;TrustServerCertificate=yes"},
         {"unsupported_option": True},
     ],
 )
