@@ -44,9 +44,9 @@ def build_databricks_uri(db_config) -> str:
     """Build a stable datasource URI without embedding credentials."""
     host = _config_value(db_config, "host")
     catalog = _config_value(db_config, "catalog")
-    schema = _config_value(db_config, "schema_name", "schema", "database")
-    if not host or not catalog or not schema:
-        raise ValueError("Databricks host, catalog, and schema are required")
+    schema = _config_value(db_config, "database", "schema_name", "schema")
+    if not host:
+        raise ValueError("Databricks host is required")
     query = {"http_path": _http_path(db_config)}
     if warehouse_id := _config_value(db_config, "warehouse_id"):
         query["warehouse_id"] = warehouse_id
@@ -54,15 +54,19 @@ def build_databricks_uri(db_config) -> str:
         query["auth_mode"] = auth_mode
     if profile := _config_value(db_config, "profile"):
         query["profile"] = profile
-    return f"databricks://{quote(host, safe='')}/{quote(catalog, safe='')}/{quote(schema, safe='')}?{urlencode(query)}"
+    path = f"/{quote(catalog, safe='')}" if catalog or schema else ""
+    if schema:
+        path += f"/{quote(schema, safe='')}"
+    return f"databricks://{quote(host, safe='')}{path}?{urlencode(query)}"
 
 
 def resolve_databricks_context(db_config, uri: str) -> Tuple[str, str, str, str]:
     """Resolve ``(db_type, catalog, schema, unused)`` for Datus."""
     parsed = urlsplit(uri or "")
-    segments = [unquote(part) for part in parsed.path.split("/") if part]
-    catalog = segments[0] if segments else _config_value(db_config, "catalog")
-    schema = segments[1] if len(segments) > 1 else _config_value(db_config, "schema_name", "schema", "database")
+    # Keep the empty catalog slot in //schema.
+    catalog_path, _, schema_path = parsed.path.removeprefix("/").partition("/")
+    catalog = unquote(catalog_path) or _config_value(db_config, "catalog")
+    schema = unquote(schema_path) or _config_value(db_config, "database", "schema_name", "schema")
     return "databricks", catalog, schema, ""
 
 

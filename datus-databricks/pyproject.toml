@@ -18,14 +18,14 @@ classifiers = [
 ]
 
 dependencies = [
-    "datus-db-core>=0.1.10",
+    "datus-db-core>=0.1.13",
     "datus-sqlalchemy>=0.1.12",
-    "databricks-sdk>=0.30",
-    # Connector 4.x requires pandas>=2.2, which this workspace cannot resolve
-    # while datus-snowflake keeps pandas<2.2. The SQLAlchemy dialect ships in
-    # the connector's sqlalchemy extra through 3.x.
-    "databricks-sql-connector[sqlalchemy]>=3.7.4,<4",
-    "pydantic>=2.0.0",
+    # Earlier SDKs look up CLI tokens by host and drop the selected profile name.
+    "databricks-sdk>=0.94",
+    "databricks-sql-connector>=4.10,<5",
+    "databricks-sqlalchemy>=2.0.10,<3",
+    "sqlalchemy>=2.0.31; python_version >= '3.13'",
+    "pydantic>=2.11,<3",
 ]
 
 [project.optional-dependencies]
@@ -41,6 +41,9 @@ Issues = "https://github.com/Datus-ai/datus-db-adapters/issues"
 
 [project.entry-points."datus.adapters"]
 databricks = "datus_databricks:register"
+
+[project.entry-points."datus.skills"]
+databricks = "datus_databricks.skills:get_skills_dir"
 
 [tool.uv.sources]
 datus-db-core = { workspace = true }
@@ -66,3 +69,14 @@ python_functions = ["test_*"]
 [tool.coverage.run]
 source = ["datus_databricks"]
 omit = ["tests/*", "**/__init__.py"]
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise AssertionError",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "class .*\\bProtocol\\):",
+    "@(abc\\.)?abstractmethod",
+]

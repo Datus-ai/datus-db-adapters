@@ -1,3 +1,9 @@
+[targets.databricks]
+package = "datus-databricks"
+kind = "cloud"
+# Run the SQL Warehouse contract with a dedicated catalog and scoped credentials.
+enabled = false
+
 [targets.athena]
 package = "datus-athena"
 kind = "cloud"
@@ -123,5 +129,4 @@ packages_without_live_targets = [
     "datus-db-core",
     "datus-redshift",
     "datus-sqlalchemy",
-    "datus-databricks", # SQL warehouse: no self-hosted compose target yet.
 ]

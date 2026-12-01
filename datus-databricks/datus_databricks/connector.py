@@ -2,13 +2,25 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
+import configparser
+import os
 import re
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union, override
 
 from pandas import DataFrame
+from sqlalchemy import text
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import DBAPIError
 
-from datus_db_core import TABLE_TYPE, CatalogSupportMixin, DatusDbException, ErrorCode, get_logger
+from datus_db_core import (
+    TABLE_TYPE,
+    CatalogSupportMixin,
+    DatusDbException,
+    ErrorCode,
+    MaterializedViewSupportMixin,
+    get_logger,
+)
 from datus_sqlalchemy import SQLAlchemyConnector
 
 from .config import DatabricksConfig
@@ -17,21 +29,33 @@ from .handlers import parse_databricks_identifier
 logger = get_logger(__name__)
 
 _SYSTEM_NAMESPACES = {"information_schema", "sys"}
+_HIVE_CATALOGS = {"hive_metastore", "spark_catalog"}
 
 
 def _profile_config(profile: str, host: str):
     """Load a Databricks CLI profile. The token stays in the CLI cache."""
     from databricks.sdk.core import Config
 
-    return Config(profile=profile, host=f"https://{host}")
+    # The SDK merges DATABRICKS_HOST before reading the profile. Check the named
+    # section itself and treat DEFAULT as a separate profile, just like the CLI.
+    profiles = configparser.ConfigParser(interpolation=None, default_section="")
+    path = Path(os.environ.get("DATABRICKS_CONFIG_FILE") or "~/.databrickscfg").expanduser()
+    try:
+        with path.open(encoding="utf-8") as stream:
+            profiles.read_file(stream)
+    except (OSError, UnicodeError, configparser.Error):
+        raise ValueError("Could not read Databricks CLI profile configuration") from None
+    profile_host = profiles.get(profile, "host", fallback="")
+    if not profile_host or DatabricksConfig.normalize_host(profile_host).casefold() != host.casefold():
+        raise ValueError("Databricks profile host does not match datasource host")
+    return Config(host=f"https://{host}", profile=profile, auth_type="databricks-cli")
 
 
-class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
-    """Databricks SQL warehouse connector backed by the SQLAlchemy dialect in ``databricks-sql-connector``.
+class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, MaterializedViewSupportMixin):
+    """Databricks SQL warehouse connector backed by the ``databricks-sqlalchemy`` dialect.
 
     The engine URL carries the warehouse, catalog, and schema. Credentials are
-    attached per physical connection: a CLI profile header factory, or an
-    access token. Neither is written into the URL.
+    attached per physical connection using a PAT or renewable OAuth credentials.
     """
 
     def __init__(self, config: Union[DatabricksConfig, dict]):
@@ -46,8 +70,8 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
             dialect="databricks",
             timeout_seconds=config.timeout_seconds,
         )
-        self._default_catalog = config.catalog
-        self._default_database = config.schema_name
+        self._default_catalog = config.catalog or ""
+        self._default_database = config.schema_name or ""
         self._sdk_config = None
         self.configure_connection(
             connect_args={
@@ -59,17 +83,69 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
 
     @staticmethod
     def _connection_url(config: DatabricksConfig) -> str:
-        return str(
-            URL.create(
-                "databricks",
-                host=config.host,
-                query={
-                    "http_path": config.resolved_http_path(),
-                    "catalog": config.catalog,
-                    "schema": config.schema_name,
-                },
-            )
-        )
+        query = {"http_path": config.resolved_http_path()}
+        # A single-catalog endpoint rejects catalog in the OpenSession request.
+        # Select an explicitly requested Hive catalog after opening a neutral session.
+        if (config.catalog or "").casefold() in _HIVE_CATALOGS:
+            return str(URL.create("databricks", host=config.host, query=query))
+        if config.catalog:
+            query["catalog"] = config.catalog
+        if config.schema_name:
+            query["schema"] = config.schema_name
+        return str(URL.create("databricks", host=config.host, query=query))
+
+    @override
+    def _create_engine(self, connection_string, **options):
+        engine = super()._create_engine(connection_string, **options)
+        config = self.databricks_config
+        explicit_hive = (config.catalog or "").casefold() in _HIVE_CATALOGS
+        if explicit_hive or not (config.catalog and config.schema_name):
+            # Capture the initial session before the pool is published or a caller can issue USE.
+            try:
+                with engine.connect() as conn:
+                    self._warehouse_catalog, self._warehouse_schema = self._session_namespace(conn)
+            except Exception:
+                engine.dispose()
+                raise
+        return engine
+
+    def _session_namespace(self, conn):
+        config = self.databricks_config
+        try:
+            catalog, schema = conn.exec_driver_sql("SELECT current_catalog(), current_schema()").one()
+            target = config.catalog or catalog
+            if target and target.casefold() in _HIVE_CATALOGS:
+                # A UC warehouse can also have Hive as its default. Verify the capability once per pool.
+                self._use(conn, "CATALOG", target)
+                if config.catalog and target.casefold() != catalog.casefold() and not config.schema_name:
+                    schema = conn.exec_driver_sql("SELECT current_schema()").scalar_one()
+            return target or "", config.schema_name or schema
+        except DBAPIError as exc:
+            if "[UC_NOT_ENABLED]" not in str(exc.orig) or (
+                config.catalog and config.catalog.casefold() not in _HIVE_CATALOGS
+            ):
+                raise
+            return "", config.schema_name or conn.exec_driver_sql("SELECT current_database()").scalar_one()
+
+    @SQLAlchemyConnector.catalog_name.getter
+    def catalog_name(self) -> str:
+        return self._effective_catalog()
+
+    def _effective_catalog(self, name: str = "") -> str:
+        name = name or super().catalog_name
+        default = self.default_catalog()
+        if default:
+            return name or default
+        if name and name.casefold() not in _HIVE_CATALOGS:
+            raise ValueError(f"Catalog {name!r} requires Unity Catalog")
+        return ""
+
+    @SQLAlchemyConnector.database_name.getter
+    def database_name(self) -> str:
+        if schema := super().database_name or self.databricks_config.schema_name:
+            return schema
+        self._ensure_engine()
+        return self._warehouse_schema
 
     def _connection_parameters(self) -> Dict[str, Any]:
         config = self.databricks_config
@@ -81,11 +157,24 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
     def _oauth_config(self):
         if self._sdk_config is None:
             try:
-                self._sdk_config = _profile_config(self.databricks_config.profile, self.databricks_config.host)
+                config = self.databricks_config
+                if config.auth_mode == "oauth_m2m":
+                    from databricks.sdk.core import Config
+
+                    self._sdk_config = Config(
+                        host=f"https://{config.host}",
+                        auth_type="oauth-m2m",
+                        client_id=config.client_id,
+                        client_secret=config.client_secret.get_secret_value(),
+                    )
+                else:
+                    self._sdk_config = _profile_config(config.profile, config.host)
             except Exception as exc:
                 raise DatusDbException(
                     ErrorCode.DB_AUTHENTICATION_FAILED,
-                    message_args={"error_message": f"Databricks profile auth failed: {exc}"},
+                    message_args={
+                        "error_message": f"Could not initialize Databricks {self.databricks_config.auth_mode} credentials"
+                    },
                 ) from exc
         return self._sdk_config
 
@@ -97,26 +186,23 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
     def _uc_schema(self, database_name: str = "", schema_name: str = "") -> str:
         return database_name or schema_name or self.database_name
 
-    def _qualified_namespace(self, catalog_name: str = "", database_name: str = "", schema_name: str = "") -> str:
-        catalog = catalog_name or self.catalog_name
-        schema = self._uc_schema(database_name, schema_name)
-        if not catalog or not schema:
-            raise DatusDbException(
-                ErrorCode.DB_FAILED,
-                message_args={"error_message": "Databricks catalog and schema are required"},
-            )
-        return f"{self.quote_identifier(catalog)}.{self.quote_identifier(schema)}"
+    @override
+    def switch_context(self, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
+        # Agent calls this with schema_name. Databricks has just one level below a catalog.
+        super().switch_context(catalog_name=catalog_name, database_name=database_name or schema_name)
+
+    @override
+    def _conn(self, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
+        return super()._conn(catalog_name=catalog_name, database_name=database_name or schema_name)
 
     @override
     def do_switch_context(self, conn, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
-        catalog = catalog_name or self.catalog_name
+        catalog = self._effective_catalog(catalog_name)
         schema = database_name or schema_name or self.database_name
-        catalog_changed = bool(catalog and catalog != self.databricks_config.catalog)
-        schema_changed = bool(schema and schema != self.databricks_config.schema_name)
-        if catalog_changed:
+        # A physical connection can return from another request's namespace.
+        if catalog:
             self._use(conn, "CATALOG", catalog)
-        if schema and (schema_changed or catalog_changed):
-            self._use(conn, "SCHEMA", schema)
+        self._use(conn, "SCHEMA", schema)
 
     def _use(self, conn, kind: str, name: str) -> None:
         conn.exec_driver_sql(
@@ -144,11 +230,11 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
         table_name: str = "",
     ) -> str:
         catalog, schema, name = self._resolve_table(table_name, catalog_name, database_name, schema_name)
-        return ".".join(part for part in (catalog, schema, name) if part)
+        return self._object_identifier(catalog, schema, name)
 
     def _resolve_table(self, table_name: str, catalog_name: str, database_name: str, schema_name: str):
         parsed = parse_databricks_identifier(table_name)
-        catalog = parsed["catalog_name"] or catalog_name or self.catalog_name
+        catalog = self._effective_catalog(parsed["catalog_name"] or catalog_name)
         schema = parsed["database_name"] or self._uc_schema(database_name, schema_name)
         return catalog, schema, parsed["table_name"] or table_name
 
@@ -158,6 +244,8 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
 
     @override
     def get_catalogs(self) -> List[str]:
+        if not self.catalog_name:
+            return []
         frame = self._execute_pandas("SHOW CATALOGS")
         return self._names(frame, "catalog")
 
@@ -167,11 +255,15 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
 
     @override
     def default_catalog(self) -> str:
-        return self.databricks_config.catalog
+        catalog = self.databricks_config.catalog
+        if catalog and catalog.casefold() not in _HIVE_CATALOGS:
+            return catalog
+        self._ensure_engine()
+        return self._warehouse_catalog
 
     @override
     def get_databases(self, catalog_name: str = "", include_sys: bool = False) -> List[str]:
-        catalog = catalog_name or self.catalog_name
+        catalog = self._effective_catalog(catalog_name)
         sql = f"SHOW SCHEMAS IN {self.quote_identifier(catalog)}" if catalog else "SHOW SCHEMAS"
         names = self._names(self._execute_pandas(sql), "databaseName", "namespace")
         if include_sys:
@@ -185,46 +277,60 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
 
     @override
     def get_tables(self, catalog_name: str = "", database_name: str = "", schema_name: str = "") -> List[str]:
-        namespace = self._qualified_namespace(catalog_name, database_name, schema_name)
-        table_names = self._names(self._execute_pandas(f"SHOW TABLES IN {namespace}"), "tableName")
-        view_names = set(self._names(self._execute_pandas(f"SHOW VIEWS IN {namespace}"), "viewName"))
-        names = [name for name in table_names if name not in view_names]
-        return [self._qualify_listed(name, catalog_name, database_name, schema_name) for name in names]
+        return self._list_objects("table", catalog_name, database_name, schema_name)
 
     @override
     def get_views(self, catalog_name: str = "", database_name: str = "", schema_name: str = "") -> List[str]:
-        return self._views(catalog_name, database_name, schema_name, materialized_only=False)
+        return self._list_objects("view", catalog_name, database_name, schema_name)
 
     @override
     def get_materialized_views(
         self, catalog_name: str = "", database_name: str = "", schema_name: str = ""
     ) -> List[str]:
-        return self._views(catalog_name, database_name, schema_name, materialized_only=True)
+        return self._list_objects("mv", catalog_name, database_name, schema_name)
 
-    def _views(self, catalog_name: str, database_name: str, schema_name: str, materialized_only: bool) -> List[str]:
-        namespace = self._qualified_namespace(catalog_name, database_name, schema_name)
-        frame = self._execute_pandas(f"SHOW VIEWS IN {namespace}")
-        if frame.empty or "viewName" not in frame.columns:
-            return []
-        names = [
-            str(row["viewName"]) for _, row in frame.iterrows() if not materialized_only or self._is_materialized(row)
-        ]
-        return [self._qualify_listed(name, catalog_name, database_name, schema_name) for name in names]
+    def _object_identifier(self, *parts: str) -> str:
+        # Keep simple identifiers readable and escape components that need to round-trip.
+        return ".".join(self.quote_identifier(p) if "." in p or "`" in p else p for p in parts if p)
 
-    @staticmethod
-    def _is_materialized(row) -> bool:
-        if "isMaterialized" not in row.index:
-            return False
-        flag = row["isMaterialized"]
-        return flag is True or str(flag).lower() == "true"
-
-    def _qualify_listed(self, name: str, catalog_name: str, database_name: str, schema_name: str) -> str:
-        # Always return catalog.schema.table. A two-part name is read by
-        # Databricks as schema.table, so dropping the schema when the caller
-        # passed one produced `catalog`.`table` and TABLE_OR_VIEW_NOT_FOUND.
-        catalog = catalog_name or self.catalog_name
+    def _list_objects(self, kind: str, catalog_name: str, database_name: str, schema_name: str) -> List[str]:
+        catalog = self._effective_catalog(catalog_name)
         schema = self._uc_schema(database_name, schema_name)
-        return ".".join(part for part in (catalog, schema, name) if part)
+        if not catalog or catalog.casefold() in _HIVE_CATALOGS:
+            names = self._hive_objects(kind, catalog, schema)
+            return [self._object_identifier(catalog, schema, name) for name in names]
+        # Unity Catalog distinguishes native metric views here. They support MEASURE(), not SELECT *.
+        predicates = {
+            "sample_view": "table_type = 'VIEW'",
+            "metric_view": "table_type = 'METRIC_VIEW'",
+            "table": "table_type NOT IN ('VIEW', 'METRIC_VIEW', 'MATERIALIZED_VIEW')",
+            "view": "table_type IN ('VIEW', 'METRIC_VIEW')",
+            "mv": "table_type = 'MATERIALIZED_VIEW'",
+        }
+        statement = text(
+            f"SELECT table_name FROM {self.quote_identifier(catalog)}.information_schema.tables "
+            f"WHERE table_schema = lower(:schema) AND {predicates[kind]} ORDER BY table_name"
+        )
+        with self._conn() as connection:
+            names = connection.execute(statement, {"schema": schema}).scalars()
+            return [self._object_identifier(catalog, schema, name) for name in names]
+
+    def _hive_objects(self, kind: str, catalog: str, schema: str) -> List[str]:
+        if kind in ("mv", "metric_view"):
+            return []
+        namespace = ".".join(self.quote_identifier(p) for p in (catalog, schema) if p)
+
+        def permanent_names(command: str, column: str) -> List[str]:
+            frame = self._execute_pandas(f"SHOW {command} IN {namespace}")
+            if frame.empty:
+                return []
+            return self._names(frame.loc[~frame["isTemporary"]], column)
+
+        views = permanent_names("VIEWS", "viewName")
+        if kind != "table":
+            return views
+        view_names = set(views)
+        return [name for name in permanent_names("TABLES", "tableName") if name not in view_names]
 
     @override
     def get_schema(
@@ -241,8 +347,8 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
         columns: List[Dict[str, Any]] = []
         for _, row in frame.iterrows():
             name = str(row.iloc[0] or "").strip()
-            if not name or name.startswith("#"):
-                continue
+            if not name or (name.startswith("#") and not row.iloc[1]):
+                break
             columns.append(
                 {
                     "cid": len(columns),
@@ -272,6 +378,10 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
     ) -> List[Dict[str, str]]:
         return self._objects_with_ddl("view", catalog_name, database_name, schema_name, None)
 
+    @override
+    def get_materialized_views_with_ddl(self, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
+        return self._objects_with_ddl("mv", catalog_name, database_name, schema_name, None)
+
     def _objects_with_ddl(
         self,
         object_type: str,
@@ -280,59 +390,35 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
         schema_name: str,
         tables: Optional[List[str]],
     ) -> List[Dict[str, str]]:
-        names = self._ddl_names(object_type, catalog_name, database_name, schema_name, tables)
-        catalog = catalog_name or self.catalog_name
-        schema = self._uc_schema(database_name, schema_name)
-        return [
-            self._ddl_entry(object_type, catalog, schema, catalog_name, database_name, schema_name, name)
-            for name in names
-        ]
-
-    def _ddl_entry(
-        self,
-        object_type: str,
-        catalog: str,
-        schema: str,
-        catalog_name: str,
-        database_name: str,
-        schema_name: str,
-        name: str,
-    ) -> Dict[str, str]:
-        bare = self._bare_name(name)
-        full_name = self.full_name(catalog_name, database_name, schema_name, name)
-        return {
-            "identifier": self.identifier(catalog, schema, "", bare),
-            "catalog_name": catalog,
-            "database_name": schema,
-            "schema_name": "",
-            "table_name": bare,
-            "table_type": object_type,
-            "definition": self._definition_or_placeholder(full_name, bare),
-        }
-
-    def _ddl_names(
-        self,
-        object_type: str,
-        catalog_name: str,
-        database_name: str,
-        schema_name: str,
-        tables: Optional[List[str]],
-    ) -> List[str]:
         if tables:
-            return list(tables)
-        if object_type == "view":
-            return self.get_views(catalog_name, database_name, schema_name)
-        return self.get_tables(catalog_name, database_name, schema_name)
-
-    def _definition_or_placeholder(self, full_name: str, bare_name: str) -> str:
-        try:
-            frame = self._execute_pandas(f"SHOW CREATE TABLE {full_name}")
-        except Exception as exc:
-            logger.warning("Could not get DDL for %s: %s", full_name, exc)
-            return f"-- DDL not available for {bare_name}"
-        if frame.empty:
-            return f"-- DDL not available for {bare_name}"
-        return str(frame.iloc[0, 0])
+            names = tables
+        else:
+            names = self._list_objects(object_type, catalog_name, database_name, schema_name)
+        entries = []
+        for name in names:
+            catalog, schema, bare = self._resolve_table(name, catalog_name, database_name, schema_name)
+            full = ".".join(self.quote_identifier(p) for p in (catalog, schema, bare) if p)
+            try:
+                frame = self._execute_pandas(f"SHOW CREATE TABLE {full}")
+                if frame.empty or not frame.iloc[0, 0]:
+                    raise DatusDbException(ErrorCode.DB_FAILED, message_args={"error_message": f"No DDL for {full}"})
+            except Exception as exc:
+                if tables:
+                    raise
+                logger.warning("Could not read DDL for %s: %s", full, exc)
+                continue
+            entries.append(
+                {
+                    "identifier": self._object_identifier(catalog, schema, bare),
+                    "catalog_name": catalog,
+                    "database_name": schema,
+                    "schema_name": "",
+                    "table_name": bare,
+                    "table_type": object_type,
+                    "definition": str(frame.iloc[0, 0]),
+                }
+            )
+        return entries
 
     @override
     def get_sample_rows(
@@ -347,17 +433,15 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
         limit = self._sample_limit(top_n)
         if table_type not in ("table", "view", "mv", "full"):
             raise DatusDbException(ErrorCode.COMMON_FIELD_INVALID, f"Unsupported table_type: {table_type}")
-        catalog = catalog_name or self.catalog_name
-        schema = self._uc_schema(database_name, schema_name)
         samples = []
         targets = self._sample_targets(tables, table_type, catalog_name, database_name, schema_name)
         for table_name, object_type in targets:
-            frame = self._execute_pandas(
-                f"SELECT * FROM {self.full_name(catalog, schema, '', table_name)} LIMIT {limit}"
-            )
+            catalog, schema, bare = self._resolve_table(table_name, catalog_name, database_name, schema_name)
+            full = ".".join(self.quote_identifier(p) for p in (catalog, schema, bare) if p)
+            frame = self._execute_pandas(f"SELECT * FROM {full} LIMIT {limit}")
             if frame.empty:
                 continue
-            samples.append(self._sample_entry(catalog, schema, table_name, object_type, frame))
+            samples.append(self._sample_entry(catalog, schema, bare, object_type, frame))
         return samples
 
     @staticmethod
@@ -380,22 +464,35 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
     ) -> List[tuple]:
         if tables:
             label = "table" if table_type == "full" else table_type
-            return [(self._bare_name(name), label) for name in tables]
+            targets = []
+            metric_views_by_schema = {}
+            for name in tables:
+                catalog, schema, bare = self._resolve_table(name, catalog_name, database_name, schema_name)
+                scope = (catalog.casefold(), schema.casefold())
+                if scope not in metric_views_by_schema:
+                    metric_views_by_schema[scope] = {
+                        view.casefold() for view in self._list_objects("metric_view", catalog, schema, "")
+                    }
+                if self._object_identifier(catalog, schema, bare).casefold() not in metric_views_by_schema[scope]:
+                    targets.append((name, label))
+            return targets
         targets = []
         if table_type in ("table", "full"):
             targets.extend(self._named(self.get_tables(catalog_name, database_name, schema_name), "table"))
         if table_type in ("view", "full"):
-            targets.extend(self._named(self.get_views(catalog_name, database_name, schema_name), "view"))
+            targets.extend(
+                self._named(self._list_objects("sample_view", catalog_name, database_name, schema_name), "view")
+            )
         if table_type in ("mv", "full"):
             targets.extend(self._named(self.get_materialized_views(catalog_name, database_name, schema_name), "mv"))
         return targets
 
     def _named(self, names: List[str], object_type: str) -> List[tuple]:
-        return [(self._bare_name(name), object_type) for name in names]
+        return [(name, object_type) for name in names]
 
     def _sample_entry(self, catalog: str, schema: str, table_name: str, object_type: str, frame: DataFrame):
         return {
-            "identifier": self.identifier(catalog, schema, "", table_name),
+            "identifier": self._object_identifier(catalog, schema, table_name),
             "catalog_name": catalog,
             "database_name": schema,
             "schema_name": "",
@@ -403,10 +500,6 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
             "table_type": object_type,
             "sample_rows": frame.to_csv(index=False),
         }
-
-    @staticmethod
-    def _bare_name(name: str) -> str:
-        return name.split(".")[-1].strip("`")
 
     @staticmethod
     def _names(frame: DataFrame, *preferred: str) -> List[str]:
@@ -427,8 +520,8 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin):
             "db_type": "databricks",
             "host": config.host,
             "http_path": config.resolved_http_path(),
-            "catalog": self.catalog_name,
-            "schema": self.database_name,
+            "catalog": super().catalog_name or None,
+            "schema": super().database_name or None,
             "auth_mode": config.auth_mode,
             "profile": config.profile,
         }

@@ -601,6 +601,15 @@ def parse_context_switch(sql: str, dialect: str) -> Optional[Dict[str, Any]]:
         if not identifier and not database and not catalog:
             return None
 
+        if normalized_dialect == "databricks" and kind in {"", "SCHEMA", "DATABASE", "CATALOG"}:
+            # Unity Catalog has two namespace levels. USE CATALOG also resets
+            # the active schema to default, even on an existing session.
+            if kind == "CATALOG":
+                result.update(catalog_name=identifier, database_name="default", target="catalog")
+            else:
+                result.update(catalog_name=database, database_name=identifier, target="database")
+            return result
+
         if kind == "CATALOG":
             result["catalog_name"] = identifier or database or catalog
             result["target"] = "catalog"

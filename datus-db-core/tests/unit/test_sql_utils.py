@@ -365,6 +365,18 @@ class TestParseContextSwitch:
     def test_none_input(self):
         assert parse_context_switch(None, "mysql") is None
 
+    @pytest.mark.parametrize(
+        "statement,catalog,database",
+        [
+            ("USE CATALOG sales", "sales", "default"),
+            ("USE SCHEMA reporting", "", "reporting"),
+            ("USE `other`.`reporting`", "other", "reporting"),
+        ],
+    )
+    def test_databricks_namespace_after_use(self, statement, catalog, database):
+        context = parse_context_switch(statement, "databricks")
+        assert (context["catalog_name"], context["database_name"], context["schema_name"]) == (catalog, database, "")
+
     def test_use_duckdb_single_identifier(self):
         result = parse_context_switch("USE my_schema", "duckdb")
         assert result is not None

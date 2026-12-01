@@ -20,17 +20,26 @@ def _config(**overrides):
     return DatabricksConfig(**values)
 
 
-def test_uri_omits_credentials():
-    config = _config(auth_mode="access_token", profile=None, access_token="dapi-secret")
+@pytest.mark.parametrize(
+    ("catalog", "schema", "path"),
+    [
+        ("main", "analytics", "/main/analytics"),
+        ("main", None, "/main"),
+        (None, "sales/eu", "//sales%2Feu"),
+        (None, None, ""),
+    ],
+)
+def test_uri_omits_credentials(catalog, schema, path):
+    config = _config(catalog=catalog, schema=schema, auth_mode="access_token", profile=None, access_token="dapi-secret")
 
     uri = build_databricks_uri(config)
 
-    assert uri.startswith("databricks://adb-1.azuredatabricks.net/main/analytics?")
+    assert uri.startswith(f"databricks://adb-1.azuredatabricks.net{path}?")
     assert "http_path=%2Fsql%2F1.0%2Fwarehouses%2Fabc" in uri
     assert "auth_mode=access_token" in uri
     assert "dapi-secret" not in uri
     assert "access_token=" not in uri
-    assert resolve_databricks_context(config, uri) == ("databricks", "main", "analytics", "")
+    assert resolve_databricks_context(config, uri) == ("databricks", catalog or "", schema or "", "")
 
 
 def test_uri_requires_a_warehouse():
