@@ -10,7 +10,7 @@ Developer container uses a self-signed certificate and explicitly opts into
 The package includes the Agent skill `db-mssql-sql`.
 
 From the adapter repository, run unit tests with
-`uv run --package datus-mssql pytest datus-mssql/tests/unit`. To start the bundled Developer fixture and run the integration suite from the repository root:
+`uv run --package datus-mssql --with pytest python -m pytest datus-mssql/tests/unit`. To start the bundled Developer fixture and run the integration suite from the repository root:
 
 ```bash
 export DATUS_TEST_MSSQL_PASSWORD="Aa1_$(openssl rand -hex 16)"
@@ -18,7 +18,7 @@ docker compose -p datus-mssql-local -f datus-mssql/testkit/compose.yml up -d --w
 export MSSQL_HOST=127.0.0.1 MSSQL_USER=sa MSSQL_TRUST_SERVER_CERTIFICATE=true
 export MSSQL_PORT="$(docker compose -p datus-mssql-local -f datus-mssql/testkit/compose.yml port mssql 1433 | sed 's/.*://')"
 export MSSQL_PASSWORD="$DATUS_TEST_MSSQL_PASSWORD"
-uv run --package datus-mssql pytest datus-mssql/tests/integration
+uv run --package datus-mssql --with pytest python -m pytest datus-mssql/tests/integration
 docker compose -p datus-mssql-local -f datus-mssql/testkit/compose.yml down -v
 ```
 
@@ -30,8 +30,8 @@ Pass `--drop` to replace just those five tables. For the official sample tests,
 restore both backups with the testkit sample loader, install the matching Dosi
 wheel and run `MSSQL_TEST_OFFICIAL_SAMPLES=1 python -m pytest datus-mssql/tests/samples`.
 
-Fork PRs run the same SQL Server environment using the versioned copy in
-`datus-mssql/testkit/`. Maintain the Compose file and ODBC helper in
+Local runs and the integration jobs in the merge queue, scheduled and manual
+workflows use the versioned fixture in `datus-mssql/testkit/`. Maintain the Compose file and ODBC helper in
 `datus-db-testkit/engines/mssql/deployment/`, then refresh both files together
 from the adapter repository root:
 

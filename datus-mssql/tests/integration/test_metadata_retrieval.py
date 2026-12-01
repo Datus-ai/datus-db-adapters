@@ -25,13 +25,22 @@ def test_multipart_names_preserve_schema_and_literal_punctuation(connector, conf
             {"id": value}
         ]
     assert connector.execute_ddl("CREATE SCHEMA sales").success
-    for name, value in (("orders", 1), ("sales.orders", 2)):
+    for name, value in (("orders", 1), ("sales.orders", 2), ("[orders]", 3), ('"orders"', 4)):
         target = f"sales.{connector.quote_identifier(name)}"
         assert connector.execute_ddl(f"CREATE TABLE {target} (id int)").success
         assert connector.execute_insert(f"INSERT INTO {target} VALUES ({value})").success
-    for requested, expected in (("sales.orders", 2), ("[sales].[orders]", 1)):
+    listed_names = connector.get_tables(database_name=config.database, schema_name="sales")
+    assert set(listed_names) == {"orders", "sales.orders", "[orders]", '"orders"'}
+    for requested, physical, expected in (
+        ("sales.orders", "sales.orders", 2),
+        ("[sales].[orders]", "orders", 1),
+        ("[orders]", "[orders]", 3),
+        ('"orders"', '"orders"', 4),
+    ):
         (sample,) = connector.get_sample_rows([requested], schema_name="sales")
         assert sample["sample_rows"] == f"id\n{expected}\n"
+        (definition,) = connector.get_tables_with_ddl(schema_name="sales", tables=[requested])
+        assert definition["table_name"] == physical
     assert connector.execute_ddl("CREATE TABLE dbo.[order] (id int)").success
     scoped_order = connector.identifier(database_name=config.database, schema_name="dbo", table_name="order")
     assert "order" in connector.get_tables(database_name=config.database, schema_name="dbo")

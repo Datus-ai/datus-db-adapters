@@ -173,7 +173,16 @@ class MSSQLConnector(SQLAlchemyConnector):
                 if parts["database_name"]:
                     cond.append("DB_NAME() = ?")
                     args.append(parts["database_name"])
-                clauses.append("(" + " AND ".join(cond) + ")")
+                match = " AND ".join(cond)
+                if schema:
+                    # Fully scoped listings return catalog names verbatim. A name
+                    # like "[orders]" can itself exist alongside "orders".
+                    match = f"""o.name = ? OR ({match} AND NOT EXISTS (
+                        SELECT 1 FROM sys.objects AS raw
+                        WHERE raw.schema_id = o.schema_id AND raw.type = o.type
+                          AND raw.is_ms_shipped = 0 AND raw.name = ?))"""
+                    args = [table, *args, table]
+                clauses.append("(" + match + ")")
                 params.extend(args)
             query += " AND (" + " OR ".join(clauses) + ")"
         with self._conn(database_name=db) as conn:
