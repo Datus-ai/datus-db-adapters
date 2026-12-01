@@ -79,8 +79,10 @@ def test_dsn_reaches_driver_without_url_host_encoding(dsn):
     from sqlalchemy.dialects.oracle.oracledb import OracleDialect_oracledb
     from sqlalchemy.engine.url import make_url
 
-    config = OracleConfig(username="user@corp", password="p@ss:w/rd#1", dsn=dsn)
+    username = "user%40 @corp"
+    password = "p%40ss:w/rd#1"
+    config = OracleConfig(username=username, password=password, dsn=dsn)
     dialect = OracleDialect_oracledb(dbapi=oracledb)
     positional, kwargs = dialect.create_connect_args(make_url(build_oracle_uri(config)))
     assert positional == []
-    assert kwargs == {"dsn": dsn, "user": "user@corp", "password": "p@ss:w/rd#1"}
+    assert kwargs == {"dsn": dsn, "user": username, "password": password}
