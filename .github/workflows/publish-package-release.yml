@@ -12,6 +12,7 @@ on:
           - datus-db-core
           - datus-sqlalchemy
           - datus-mysql
+          - datus-mssql
           - datus-postgresql
           - datus-starrocks
           - datus-doris

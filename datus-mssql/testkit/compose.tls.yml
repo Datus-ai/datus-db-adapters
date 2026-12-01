@@ -1,0 +1,15 @@
+services:
+  mssql:
+    user: root
+    volumes:
+      - ${DATUS_TEST_TLS_DIR:?Generate disposable certificates first}/server.crt:/tls/server.crt:ro
+      - ${DATUS_TEST_TLS_DIR:?Generate disposable certificates first}/server.key:/tls/server.key:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        install -o mssql -g mssql -m 600 /tls/server.key /var/opt/mssql/server.key
+        install -o mssql -g mssql -m 644 /tls/server.crt /var/opt/mssql/server.crt
+        /opt/mssql/bin/mssql-conf set network.tlscert /var/opt/mssql/server.crt
+        /opt/mssql/bin/mssql-conf set network.tlskey /var/opt/mssql/server.key
+        exec setpriv --reuid=mssql --regid=mssql --init-groups /opt/mssql/bin/sqlservr

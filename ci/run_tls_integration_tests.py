@@ -19,6 +19,7 @@ def run(adapter: str) -> None:
     prefix = adapter.upper()
     service, internal_port = {
         "mysql": ("mysql", "3306"),
+        "mssql": ("mssql", "1433"),
         "postgresql": ("postgres", "5432"),
         "clickhouse": ("clickhouse", "8443"),
         "trino": ("trino", "8443"),
@@ -40,7 +41,22 @@ def run(adapter: str) -> None:
                 f"DATUS_TEST_{prefix}_DATABASE": "test",
             }
         )
-        if adapter == "mysql":
+        client_python = ["python"]
+        if adapter == "mssql":
+            # Linux ODBC may connect to the machine's network address for
+            # localhost. Dial the published loopback address and verify the DNS SAN.
+            env.update(
+                MSSQL_USER="sa",
+                MSSQL_PASSWORD="Datus-Testkit_2022",
+                DATUS_TEST_MSSQL_PASSWORD="Datus-Testkit_2022",
+                MSSQL_HOST_PORT="0",
+                MSSQL_HOST="127.0.0.1",
+                MSSQL_HOSTNAME_IN_CERTIFICATE="localhost",
+                MSSQL_TRUST_SERVER_CERTIFICATE="false",
+            )
+            # uv needs its normal CA bundle to resolve packages before starting Python.
+            client_python = ["env", f"SSL_CERT_FILE={directory}/ca.crt", "python"]
+        elif adapter == "mysql":
             env["DATUS_TEST_MYSQL_ROOT_PASSWORD"] = "test_password"
             env["MYSQL_SSL_CA"] = f"{directory}/ca.crt"
         elif adapter == "postgresql":
@@ -74,15 +90,20 @@ def run(adapter: str) -> None:
                     "TRINO_REQUIRED": "1",
                 }
             )
+        compose_files = (
+            ("datus-mssql/testkit/compose.yml", "datus-mssql/testkit/compose.tls.yml")
+            if adapter == "mssql"
+            else (f"datus-{adapter}/docker-compose.yml", f"datus-{adapter}/docker-compose.tls.yml")
+        )
         compose = [
             "docker",
             "compose",
             "-p",
             project,
             "-f",
-            f"datus-{adapter}/docker-compose.yml",
+            compose_files[0],
             "-f",
-            f"datus-{adapter}/docker-compose.tls.yml",
+            compose_files[1],
         ]
 
         def command(args, **options):
@@ -99,7 +120,15 @@ def run(adapter: str) -> None:
                 plain = command([*compose, "port", service, "8080"], capture_output=True, text=True).stdout.strip()
                 env["TRINO_PLAIN_PORT"] = plain.rsplit(":", 1)[1]
             command(
-                ["uv", "run", "--package", f"datus-{adapter}", "python", "-m", f"ci.integration.readiness.{adapter}"]
+                [
+                    "uv",
+                    "run",
+                    "--package",
+                    f"datus-{adapter}",
+                    *client_python,
+                    "-m",
+                    f"ci.integration.readiness.{adapter}",
+                ]
             )
             command(
                 [
@@ -109,7 +138,7 @@ def run(adapter: str) -> None:
                     f"datus-{adapter}",
                     "--with",
                     "pytest",
-                    "python",
+                    *client_python,
                     "-m",
                     "pytest",
                     f"datus-{adapter}/tests/integration",
@@ -135,7 +164,7 @@ if __name__ == "__main__":
 
     signal.signal(signal.SIGTERM, interrupted)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("adapter", choices=("mysql", "postgresql", "clickhouse", "trino"))
+    parser.add_argument("adapter", choices=("mssql", "mysql", "postgresql", "clickhouse", "trino"))
     args = parser.parse_args()
     try:
         run(args.adapter)

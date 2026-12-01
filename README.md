@@ -26,6 +26,7 @@ datus-agent (Core package - SQLite/DuckDB only)
 Plugin Adapters (Independent packages, install as needed)
 ├── datus-sqlalchemy (SQLAlchemy base layer)
 │   ├── datus-mysql
+│   ├── datus-mssql
 │   ├── datus-starrocks
 │   ├── datus-postgresql
 │   ├── datus-hologres

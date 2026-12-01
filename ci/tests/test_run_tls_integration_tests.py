@@ -10,6 +10,7 @@ from ci import run_tls_integration_tests as runner
     "adapter,service,port",
     [
         ("mysql", "mysql", "3306"),
+        ("mssql", "mssql", "1433"),
         ("postgresql", "postgres", "5432"),
         ("clickhouse", "clickhouse", "8443"),
         ("trino", "trino", "8443"),
@@ -20,7 +21,12 @@ def test_tls_runner_uses_target_readiness_and_always_cleans_up(monkeypatch, adap
     monkeypatch.setattr(
         runner.os,
         "environ",
-        {"PATH": "/usr/bin:/bin", "REQUESTS_CA_BUNDLE": "/external/ca.pem", "CURL_CA_BUNDLE": "/external/ca.pem"},
+        {
+            "PATH": "/usr/bin:/bin",
+            "REQUESTS_CA_BUNDLE": "/external/ca.pem",
+            "CURL_CA_BUNDLE": "/external/ca.pem",
+            "SSL_CERT_FILE": "/external/package-registry-ca.pem",
+        },
     )
     monkeypatch.setattr(runner, "generate", lambda path: None)
 
@@ -39,6 +45,20 @@ def test_tls_runner_uses_target_readiness_and_always_cleans_up(monkeypatch, adap
     assert calls[-1][0][-3:] == ["down", "-v", "--remove-orphans"]
     readiness = next(env for command, env in calls if f"ci.integration.readiness.{adapter}" in command)
     assert readiness[f"{adapter.upper()}_PORT"] == "18443"
+    if adapter == "mssql":
+        assert readiness["MSSQL_HOST"] == "127.0.0.1"
+        assert readiness["MSSQL_HOSTNAME_IN_CERTIFICATE"] == "localhost"
+        assert readiness["MSSQL_TRUST_SERVER_CERTIFICATE"] == "false"
+        assert readiness["SSL_CERT_FILE"] == "/external/package-registry-ca.pem"
+        command = next(args for args, _ in calls if f"ci.integration.readiness.{adapter}" in args)
+        assert command[-5:] == [
+            "env",
+            f"SSL_CERT_FILE={readiness['DATUS_TEST_TLS_DIR']}/ca.crt",
+            "python",
+            "-m",
+            "ci.integration.readiness.mssql",
+        ]
+        assert "datus-mssql/testkit/compose.yml" in calls[0][0]
     if adapter == "clickhouse":
         assert readiness["CLICKHOUSE_PROTOCOL"] == "https"
         assert readiness["CLICKHOUSE_VERIFY"] == "true"
