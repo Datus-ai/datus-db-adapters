@@ -36,7 +36,7 @@ def test_context_uri_matches_execution(scheme, port):
     assert parsed.query == {"http_scheme": scheme}
     assert "private-password" not in uri
     assert "ca.pem" not in uri
-    assert resolve_trino_context(config, uri) == ("trino", "hive+catalog", "analytics/schema", "analytics/schema")
+    assert resolve_trino_context(config, uri) == ("trino", "hive+catalog", "", "analytics/schema")
 
 
 def test_registration_and_entrypoint(monkeypatch):

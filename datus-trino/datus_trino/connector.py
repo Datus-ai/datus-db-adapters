@@ -47,13 +47,9 @@ class TrinoConnector(SQLAlchemyConnector, CatalogSupportMixin, MigrationTargetMi
         """
         if isinstance(config, dict):
             config = dict(config)
-            # Agent supplies both generic route fields for Trino's one schema namespace.
-            schema = config.pop("schema", None)
-            database = config.pop("database", None)
-            if schema and database and schema != database:
-                raise ValueError("Trino database and schema routes must match")
-            if routed_schema := schema or database:
-                config["schema_name"] = routed_schema
+            # An execution context can select a different schema from the profile default.
+            if schema := config.pop("schema", None):
+                config["schema_name"] = schema
             config = TrinoConfig(**config)
         elif not isinstance(config, TrinoConfig):
             raise TypeError(f"config must be TrinoConfig or dict, got {type(config)}")
@@ -76,7 +72,6 @@ class TrinoConnector(SQLAlchemyConnector, CatalogSupportMixin, MigrationTargetMi
         self.dialect = TRINO_DIALECT
         self._default_catalog = config.catalog
         self._default_schema = config.schema_name
-        self._default_database = config.schema_name  # In Trino, schemas map to databases
         connect_args = {
             "request_timeout": config.timeout_seconds,
             "max_attempts": 1,
