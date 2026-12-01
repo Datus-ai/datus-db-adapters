@@ -35,7 +35,16 @@ def test_connector_initialization_with_config_object():
 
 
 @pytest.mark.acceptance
-def test_connector_initialization_with_dict():
+@pytest.mark.parametrize(
+    ("route", "schema"),
+    [
+        ({}, "analytics"),
+        ({"database": "sales"}, "sales"),
+        ({"schema": "sales"}, "sales"),
+        ({"database": "sales", "schema": "sales"}, "sales"),
+    ],
+)
+def test_connector_initialization_with_dict(route, schema):
     """Test connector initialization with dict config."""
     config_dict = {
         "host": "192.168.1.100",
@@ -44,6 +53,7 @@ def test_connector_initialization_with_dict():
         "password": "secret",
         "catalog": "iceberg",
         "schema_name": "analytics",
+        **route,
     }
 
     with patch("datus_sqlalchemy.SQLAlchemyConnector.__init__", return_value=None):
@@ -51,8 +61,14 @@ def test_connector_initialization_with_dict():
 
         assert isinstance(connector.trino_config, TrinoConfig)
         assert connector.catalog_name == "iceberg"
-        assert connector.schema_name == "analytics"
+        assert connector.schema_name == schema
+        assert connector.database_name == schema
         assert connector.dialect == "trino"
+
+
+def test_connector_rejects_conflicting_schema_routes():
+    with pytest.raises(ValueError, match="Trino database and schema routes must match"):
+        TrinoConnector({"username": "tester", "database": "orders", "schema": "payments"})
 
 
 def test_connector_initialization_invalid_type():
