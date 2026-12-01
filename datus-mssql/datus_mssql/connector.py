@@ -146,6 +146,12 @@ class MSSQLConnector(SQLAlchemyConnector):
             # an unscoped listing. Keep the schema and database in the filter.
             clauses = []
             for table in tables:
+                # A separately supplied schema makes an unquoted name a single
+                # catalog component, even when it contains a literal period.
+                if schema and not table.startswith(("[", '"')):
+                    clauses.append("o.name = ?")
+                    params.append(table)
+                    continue
                 try:
                     parts = parse_identifier(table)
                 except ValueError:
@@ -169,22 +175,23 @@ class MSSQLConnector(SQLAlchemyConnector):
                     args.append(parts["database_name"])
                 clauses.append("(" + " AND ".join(cond) + ")")
                 params.extend(args)
-                # A caller supplying schema and a literal dotted name has
-                # already separated the components.
-                if schema and "." in table and not table.startswith(("[", '"')):
-                    clauses.append("o.name = ?")
-                    params.append(table)
             query += " AND (" + " OR ".join(clauses) + ")"
         with self._conn(database_name=db) as conn:
             return [(db, *row) for row in conn.exec_driver_sql(query + " ORDER BY s.name, o.name", tuple(params))]
 
     def _names(self, kind, database, schema):
-        return [
-            self.identifier(
-                database_name="" if database else db, schema_name="" if database and schema else sc, table_name=name
+        names = []
+        for db, sc, name, _ in self._objects(kind, database, schema):
+            if database and schema:
+                names.append(name)
+                continue
+            # Qualified listings must be reversible when components contain a
+            # literal dot or punctuation. Plain components need no SQL quoting.
+            parts = (sc, name) if database else (db, sc, name)
+            names.append(
+                ".".join(part if re.fullmatch(r"[\w@$#]+", part) else self.quote_identifier(part) for part in parts)
             )
-            for db, sc, name, _ in self._objects(kind, database, schema)
-        ]
+        return names
 
     def get_tables(self, catalog_name="", database_name="", schema_name=""):
         return self._names("U", database_name, schema_name)

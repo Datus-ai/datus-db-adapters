@@ -10,6 +10,7 @@ from ci import run_tls_integration_tests as runner
     "adapter,service,port",
     [
         ("mysql", "mysql", "3306"),
+        ("mssql", "mssql", "1433"),
         ("postgresql", "postgres", "5432"),
         ("clickhouse", "clickhouse", "8443"),
         ("trino", "trino", "8443"),
@@ -39,6 +40,10 @@ def test_tls_runner_uses_target_readiness_and_always_cleans_up(monkeypatch, adap
     assert calls[-1][0][-3:] == ["down", "-v", "--remove-orphans"]
     readiness = next(env for command, env in calls if f"ci.integration.readiness.{adapter}" in command)
     assert readiness[f"{adapter.upper()}_PORT"] == "18443"
+    if adapter == "mssql":
+        assert readiness["MSSQL_TRUST_SERVER_CERTIFICATE"] == "false"
+        assert readiness["SSL_CERT_FILE"].endswith("/ca.crt")
+        assert "datus-mssql/testkit/compose.yml" in calls[0][0]
     if adapter == "clickhouse":
         assert readiness["CLICKHOUSE_PROTOCOL"] == "https"
         assert readiness["CLICKHOUSE_VERIFY"] == "true"

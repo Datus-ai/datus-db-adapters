@@ -136,7 +136,7 @@ jobs:
     needs:
       - unit-tests
       - select-integration-tests
-    runs-on: self-hosted
+    runs-on: ${{ fromJSON(matrix.adapter == 'mssql' && '["self-hosted","Linux","X64"]' || '["self-hosted"]') }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -168,7 +168,7 @@ jobs:
         run: ci/run-integration-tests.sh "${{ matrix.adapter }}"
 
       - name: Run verified TLS and certificate rejection tests
-        if: matrix.adapter == 'mysql' || matrix.adapter == 'postgresql' || matrix.adapter == 'clickhouse' || matrix.adapter == 'trino'
+        if: matrix.adapter == 'mssql' || matrix.adapter == 'mysql' || matrix.adapter == 'postgresql' || matrix.adapter == 'clickhouse' || matrix.adapter == 'trino'
         run: uv run --no-project python -m ci.run_tls_integration_tests "${{ matrix.adapter }}"
 
       - name: Stop ${{ matrix.adapter }} integration services

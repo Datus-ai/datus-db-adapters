@@ -36,7 +36,10 @@ def test_invalid_config(override):
         MSSQLConfig(**({"host": "host", "username": "u", "password": "test"} | override))
 
 
-def test_registry_skill_and_identifier_roundtrip():
+def test_registry_skill_and_identifier_roundtrip(monkeypatch):
+    registry = type(connector_registry)
+    for name in ("_connectors", "_metadata", "_capabilities", "_uri_builders", "_context_resolvers"):
+        monkeypatch.setattr(registry, name, getattr(registry, name).copy())
     register()
     assert connector_registry.get_metadata("sqlserver").parser_dialect == "tsql"
     parts = parse_identifier("[database].[Mixed.Schema].[a]]b]")
