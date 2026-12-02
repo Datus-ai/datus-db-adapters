@@ -13,7 +13,7 @@ AuthMode = Literal["oauth_profile", "access_token", "oauth_m2m"]
 class DatabricksConfig(BaseModel):
     """Databricks SQL warehouse connection configuration.
 
-    Datus ``catalog`` is a Unity Catalog catalog. Datus ``database`` is the
+    Datus ``catalog`` is a Unity Catalog catalog. Datus ``schema`` is the
     Unity Catalog schema. OAuth tokens are not stored here: ``oauth_profile``
     names a Databricks CLI profile whose token cache lives outside this package.
     """
@@ -29,7 +29,7 @@ class DatabricksConfig(BaseModel):
     schema_name: Optional[str] = Field(
         default=None,
         alias="schema",
-        description="Initial schema (Datus database); defaults to the warehouse session schema",
+        description="Initial schema; defaults to the warehouse session schema",
     )
     auth_mode: AuthMode = Field(
         default="oauth_profile",
@@ -53,14 +53,14 @@ class DatabricksConfig(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def normalize_namespace_aliases(cls, value):
-        if not isinstance(value, dict):
-            return value
-        normalized = dict(value)
-        database = normalized.pop("database", None)
-        if database is not None and str(database).strip():
-            normalized["schema"] = database
-        return normalized
+    def omit_empty_database(cls, value):
+        if isinstance(value, dict) and "database" in value:
+            if str(value["database"] or "").strip():
+                raise ValueError(
+                    "Unexpected database field for Databricks; use schema for the namespace below a catalog"
+                )
+            return {key: item for key, item in value.items() if key != "database"}
+        return value
 
     @field_validator("host")
     @classmethod

@@ -39,7 +39,12 @@ def test_uri_omits_credentials(catalog, schema, path):
     assert "auth_mode=access_token" in uri
     assert "dapi-secret" not in uri
     assert "access_token=" not in uri
-    assert resolve_databricks_context(config, uri) == ("databricks", catalog or "", schema or "", "")
+    assert resolve_databricks_context(config, uri) == ("databricks", catalog or "", "", schema or "")
+
+
+def test_catalog_only_uri_drops_the_configured_schema():
+    config = _config()
+    assert resolve_databricks_context(config, "databricks://workspace/other") == ("databricks", "other", "", "")
 
 
 def test_uri_requires_a_warehouse():
@@ -57,11 +62,15 @@ def test_uri_requires_a_warehouse():
         ("orders", {"catalog_name": "", "database_name": "", "schema_name": "", "table_name": "orders"}),
         (
             "analytics.orders",
-            {"catalog_name": "", "database_name": "analytics", "schema_name": "", "table_name": "orders"},
+            {"catalog_name": "", "database_name": "", "schema_name": "analytics", "table_name": "orders"},
+        ),
+        (
+            'main."sales.eu"."daily-""orders"',
+            {"catalog_name": "main", "database_name": "", "schema_name": "sales.eu", "table_name": 'daily-"orders'},
         ),
         (
             "`main`.`analytics`.`orders`",
-            {"catalog_name": "main", "database_name": "analytics", "schema_name": "", "table_name": "orders"},
+            {"catalog_name": "main", "database_name": "", "schema_name": "analytics", "table_name": "orders"},
         ),
     ],
 )

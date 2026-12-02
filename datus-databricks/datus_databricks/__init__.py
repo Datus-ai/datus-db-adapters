@@ -20,7 +20,7 @@ def register():
         DatabricksConnector,
         config_class=DatabricksConfig,
         display_name="Databricks SQL",
-        capabilities={"catalog", "database", "materialized_view"},
+        capabilities={"catalog", "schema", "materialized_view"},
         uri_builder=build_databricks_uri,
         context_resolver=resolve_databricks_context,
         parser_dialect="databricks",

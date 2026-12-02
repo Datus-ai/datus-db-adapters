@@ -22,15 +22,8 @@ The adapter is registered when the package is installed. Point it at a SQL wareh
 
 ### Namespace mapping
 
-Unity Catalog has two levels above a table: catalog → schema → table. Datus has three: catalog → database → schema → table. This adapter maps them as:
-
-| Datus | Databricks |
-|---|---|
-| `catalog` | Unity Catalog catalog |
-| `database` / config `schema` | Unity Catalog schema |
-| `schema` | unused |
-
-So `get_databases()` runs `SHOW SCHEMAS` and returns Unity Catalog schemas. There is no third namespace, so `get_schemas()` always returns `[]`.
+Unity Catalog uses `catalog.schema.table`. Set `catalog` and `schema` on the datasource.
+`get_schemas(catalog_name=...)` lists schemas visible in that catalog. The database coordinate is empty.
 
 Both `catalog` and `schema` are optional. You can set either one independently.
 The adapter uses the SQL warehouse session defaults for omitted values when running SQL and listing tables.

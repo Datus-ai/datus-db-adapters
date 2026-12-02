@@ -20,8 +20,8 @@ def test_warehouse_session(config, warehouse_defaults):
         assert row["identity"] and row["catalog"] and row["namespace"]
         assert connector.get_current_context() == {
             "catalog_name": row["catalog"],
-            "database_name": row["namespace"],
-            "schema_name": "",
+            "database_name": "",
+            "schema_name": row["namespace"],
         }
         if not warehouse_defaults:
             assert (row["catalog"], row["namespace"]) == (config.catalog, config.schema_name)

@@ -9,6 +9,7 @@ def test_config_defaults():
         host=" https://adb-1.19.azuredatabricks.net:443/ ",
         warehouse_id=" abc ",
         profile=" dev ",
+        database="",
     )
 
     assert config.model_dump() == {
@@ -27,23 +28,10 @@ def test_config_defaults():
     assert config.resolved_http_path() == "/sql/1.0/warehouses/abc"
 
 
-@pytest.mark.parametrize("database,expected", [(" request_schema ", "request_schema"), (" ", "original")])
-def test_database_alias_overrides_schema(database, expected):
-    config = DatabricksConfig(
-        host="adb-1.azuredatabricks.net",
-        warehouse_id="abc",
-        catalog=" main ",
-        schema=" original ",
-        database=database,
-        profile="dev",
-    )
-
-    assert (config.catalog, config.schema_name) == ("main", expected)
-
-
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
+        ({"host": "adb", "warehouse_id": "abc", "profile": "dev", "database": "sales"}, "database"),
         ({"warehouse_id": "abc", "catalog": "main", "schema": "analytics", "profile": "dev"}, "host"),
         (
             {"host": "adb", "catalog": "main", "schema": "analytics", "profile": "dev"},

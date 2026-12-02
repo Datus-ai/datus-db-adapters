@@ -19,6 +19,7 @@ from datus_db_core import (
     DatusDbException,
     ErrorCode,
     MaterializedViewSupportMixin,
+    SchemaNamespaceMixin,
     get_logger,
 )
 from datus_sqlalchemy import SQLAlchemyConnector
@@ -51,7 +52,7 @@ def _profile_config(profile: str, host: str):
     return Config(host=f"https://{host}", profile=profile, auth_type="databricks-cli")
 
 
-class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, MaterializedViewSupportMixin):
+class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, SchemaNamespaceMixin, MaterializedViewSupportMixin):
     """Databricks SQL warehouse connector backed by the ``databricks-sqlalchemy`` dialect.
 
     The engine URL carries the warehouse, catalog, and schema. Credentials are
@@ -71,7 +72,7 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
             timeout_seconds=config.timeout_seconds,
         )
         self._default_catalog = config.catalog or ""
-        self._default_database = config.schema_name or ""
+        self._default_schema = config.schema_name or ""
         self._sdk_config = None
         self.configure_connection(
             connect_args={
@@ -140,9 +141,9 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
             raise ValueError(f"Catalog {name!r} requires Unity Catalog")
         return ""
 
-    @SQLAlchemyConnector.database_name.getter
-    def database_name(self) -> str:
-        if schema := super().database_name or self.databricks_config.schema_name:
+    @SQLAlchemyConnector.schema_name.getter
+    def schema_name(self) -> str:
+        if schema := super().schema_name:
             return schema
         self._ensure_engine()
         return self._warehouse_schema
@@ -183,26 +184,34 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
         escaped = name.replace("`", "``")
         return f"`{escaped}`"
 
-    def _uc_schema(self, database_name: str = "", schema_name: str = "") -> str:
-        return database_name or schema_name or self.database_name
+    def _scope_schema(self, catalog: str, schema: str) -> str:
+        if schema:
+            return schema
+        # USE CATALOG selects its default schema, including on a reused connection.
+        if catalog and self._effective_catalog(catalog).casefold() != self.catalog_name.casefold():
+            return "default"
+        return self.schema_name
 
     @override
-    def switch_context(self, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
-        # Agent calls this with schema_name. Databricks has just one level below a catalog.
-        super().switch_context(catalog_name=catalog_name, database_name=database_name or schema_name)
+    def switch_context(self, catalog_name: str = "", database_name: str = "", schema_name: Optional[str] = None):
+        schema = "default" if schema_name == "" else self._scope_schema(catalog_name, schema_name or "")
+        super().switch_context(catalog_name=catalog_name, schema_name=schema)
 
     @override
     def _conn(self, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
-        return super()._conn(catalog_name=catalog_name, database_name=database_name or schema_name)
+        return super()._conn(catalog_name=catalog_name, schema_name=self._scope_schema(catalog_name, schema_name))
 
     @override
     def do_switch_context(self, conn, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
         catalog = self._effective_catalog(catalog_name)
-        schema = database_name or schema_name or self.database_name
+        schema = self._scope_schema(catalog, schema_name)
         # A physical connection can return from another request's namespace.
         if catalog:
             self._use(conn, "CATALOG", catalog)
-        self._use(conn, "SCHEMA", schema)
+        # USE CATALOG already selected default. Some catalogs (including system)
+        # expose that session name even though USE SCHEMA default would fail.
+        if not catalog or schema != "default":
+            self._use(conn, "SCHEMA", schema)
 
     def _use(self, conn, kind: str, name: str) -> None:
         conn.exec_driver_sql(
@@ -235,11 +244,11 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
     def _resolve_table(self, table_name: str, catalog_name: str, database_name: str, schema_name: str):
         parsed = parse_databricks_identifier(table_name)
         catalog = self._effective_catalog(parsed["catalog_name"] or catalog_name)
-        schema = parsed["database_name"] or self._uc_schema(database_name, schema_name)
+        schema = self._scope_schema(catalog, parsed["schema_name"] or schema_name)
         return catalog, schema, parsed["table_name"] or table_name
 
     @override
-    def _sys_databases(self) -> Set[str]:
+    def _sys_schemas(self) -> Set[str]:
         return set(_SYSTEM_NAMESPACES)
 
     @override
@@ -263,17 +272,16 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
 
     @override
     def get_databases(self, catalog_name: str = "", include_sys: bool = False) -> List[str]:
+        return []
+
+    @override
+    def get_schemas(self, catalog_name: str = "", database_name: str = "", include_sys: bool = False) -> List[str]:
         catalog = self._effective_catalog(catalog_name)
         sql = f"SHOW SCHEMAS IN {self.quote_identifier(catalog)}" if catalog else "SHOW SCHEMAS"
         names = self._names(self._execute_pandas(sql), "databaseName", "namespace")
         if include_sys:
             return names
         return [name for name in names if name.lower() not in _SYSTEM_NAMESPACES]
-
-    @override
-    def get_schemas(self, catalog_name: str = "", database_name: str = "", include_sys: bool = False) -> List[str]:
-        """Unity Catalog has no third namespace below catalog and schema."""
-        return []
 
     @override
     def get_tables(self, catalog_name: str = "", database_name: str = "", schema_name: str = "") -> List[str]:
@@ -291,11 +299,11 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
 
     def _object_identifier(self, *parts: str) -> str:
         # Keep simple identifiers readable and escape components that need to round-trip.
-        return ".".join(self.quote_identifier(p) if "." in p or "`" in p else p for p in parts if p)
+        return ".".join(self.quote_identifier(p) if "." in p or "`" in p or '"' in p else p for p in parts if p)
 
     def _list_objects(self, kind: str, catalog_name: str, database_name: str, schema_name: str) -> List[str]:
         catalog = self._effective_catalog(catalog_name)
-        schema = self._uc_schema(database_name, schema_name)
+        schema = self._scope_schema(catalog, schema_name)
         if not catalog or catalog.casefold() in _HIVE_CATALOGS:
             names = self._hive_objects(kind, catalog, schema)
             return [self._object_identifier(catalog, schema, name) for name in names]
@@ -411,8 +419,8 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
                 {
                     "identifier": self._object_identifier(catalog, schema, bare),
                     "catalog_name": catalog,
-                    "database_name": schema,
-                    "schema_name": "",
+                    "database_name": "",
+                    "schema_name": schema,
                     "table_name": bare,
                     "table_type": object_type,
                     "definition": str(frame.iloc[0, 0]),
@@ -471,7 +479,7 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
                 scope = (catalog.casefold(), schema.casefold())
                 if scope not in metric_views_by_schema:
                     metric_views_by_schema[scope] = {
-                        view.casefold() for view in self._list_objects("metric_view", catalog, schema, "")
+                        view.casefold() for view in self._list_objects("metric_view", catalog, "", schema)
                     }
                 if self._object_identifier(catalog, schema, bare).casefold() not in metric_views_by_schema[scope]:
                     targets.append((name, label))
@@ -494,8 +502,8 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
         return {
             "identifier": self._object_identifier(catalog, schema, table_name),
             "catalog_name": catalog,
-            "database_name": schema,
-            "schema_name": "",
+            "database_name": "",
+            "schema_name": schema,
             "table_name": table_name,
             "table_type": object_type,
             "sample_rows": frame.to_csv(index=False),
@@ -521,7 +529,7 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, Materialized
             "host": config.host,
             "http_path": config.resolved_http_path(),
             "catalog": super().catalog_name or None,
-            "schema": super().database_name or None,
+            "schema": super().schema_name or None,
             "auth_mode": config.auth_mode,
             "profile": config.profile,
         }

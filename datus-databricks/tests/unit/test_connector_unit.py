@@ -28,8 +28,8 @@ def connector():
 
 def test_connector_keeps_token_out_of_the_url(connector):
     assert connector.catalog_name == "main"
-    assert connector.database_name == "analytics"
-    assert connector.schema_name == ""
+    assert connector.database_name == ""
+    assert connector.schema_name == "analytics"
     assert connector.dialect == "databricks"
     assert "abc" in connector.connection_string
     assert "access_token" not in connector.connection_string
@@ -169,8 +169,8 @@ def test_credentials_and_timeout_reach_dbapi(monkeypatch, profile_file, mode, ti
 def test_names_and_quoting(connector):
     assert connector.quote_identifier("a`b") == "`a``b`"
     assert connector.full_name(table_name="orders") == "`main`.`analytics`.`orders`"
-    assert connector.identifier(catalog_name="other", table_name="orders") == "other.analytics.orders"
-    assert connector.get_schemas() == []
+    assert connector.identifier(catalog_name="other", table_name="orders") == "other.default.orders"
+    assert connector.get_databases() == []
     assert connector.default_catalog() == "main"
 
 
@@ -191,6 +191,10 @@ def test_checkout_restores_default_namespace_on_reuse(catalog, schema, monkeypat
             return "SELECT ?, ?", (state["CATALOG"], state["SCHEMA"])
         if statement.startswith("USE "):
             _, level, value = statement.split()
+            if level == "CATALOG":
+                state["SCHEMA"] = "default"
+            if level == "SCHEMA" and state["CATALOG"] == "system" and value == "`default`":
+                pytest.fail("the system catalog does not contain a physical default schema")
             state[level] = value.strip("`")
             return "SELECT 1", ()
         if "information_schema.tables" in statement:
@@ -202,7 +206,7 @@ def test_checkout_restores_default_namespace_on_reuse(catalog, schema, monkeypat
     monkeypatch.setattr("datus_sqlalchemy.SQLAlchemyConnector._create_engine", lambda *args, **kwargs: engine)
     try:
         # Override the namespace on the very first checkout, then reuse its physical session.
-        with connector._conn(catalog_name="other", database_name="sales") as lease:
+        with connector._conn(catalog_name="other", schema_name="sales") as lease:
             physical = lease.connection.driver_connection
             assert state == {"CATALOG": "other", "SCHEMA": "sales"}
         assert connector.get_tables() == [f"{server_catalog}.{server_schema}.orders"]
@@ -211,10 +215,12 @@ def test_checkout_restores_default_namespace_on_reuse(catalog, schema, monkeypat
             assert state == {"CATALOG": server_catalog, "SCHEMA": server_schema}
         assert connector.get_current_context() == {
             "catalog_name": server_catalog,
-            "database_name": server_schema,
-            "schema_name": "",
+            "database_name": "",
+            "schema_name": server_schema,
         }
         assert connector.full_name(table_name="orders") == f"`{server_catalog}`.`{server_schema}`.`orders`"
+        with connector._conn(catalog_name="system"):
+            assert state == {"CATALOG": "system", "SCHEMA": "default"}
         # Agent supplies the per-turn selection as schema_name.
         connector.switch_context(schema_name="selected")
         assert connector.full_name(table_name="orders") == f"`{server_catalog}`.`selected`.`orders`"
@@ -224,6 +230,9 @@ def test_checkout_restores_default_namespace_on_reuse(catalog, schema, monkeypat
             assert state["SCHEMA"] == "one_call"
         with connector._conn():
             assert state["SCHEMA"] == "selected"
+        connector.switch_context(schema_name="")
+        with connector._conn():
+            assert state == {"CATALOG": server_catalog, "SCHEMA": "default"}
     finally:
         connector.close()
 
@@ -266,7 +275,7 @@ def test_single_catalog_warehouse_uses_schema_qualified_sql(monkeypatch, configu
     monkeypatch.setattr("datus_sqlalchemy.SQLAlchemyConnector._create_engine", lambda *args, **kwargs: engine)
     try:
         assert connector.get_catalogs() == []
-        assert connector.get_databases() == ["sales"]
+        assert connector.get_schemas() == ["sales"]
         assert connector.get_tables() == ["sales.orders"]
         assert connector.get_views() == ["sales.recent"]
         assert connector.get_tables_with_ddl()[0]["definition"] == "CREATE TABLE orders (id INT)"
@@ -314,7 +323,7 @@ def test_explicit_hive_catalog_on_unity_catalog_respects_access(monkeypatch, all
 def test_context_switch_runs_use_for_another_catalog(connector):
     conn = MagicMock()
 
-    connector.do_switch_context(conn, catalog_name="other", database_name="analytics")
+    connector.do_switch_context(conn, catalog_name="other", schema_name="analytics")
 
     statements = [call.args[0] for call in conn.exec_driver_sql.call_args_list]
     assert statements == ["USE CATALOG `other`", "USE SCHEMA `analytics`"]
@@ -370,7 +379,7 @@ def test_metadata_listing_uses_unity_catalog_statements(connector, monkeypatch, 
     monkeypatch.setattr(connector, "_execute_pandas", fake_execute)
 
     assert connector.get_catalogs() == ["main", "system"]
-    assert connector.get_databases() == ["analytics"]
+    assert connector.get_schemas() == ["analytics"]
     assert connector.get_tables() == ["main.analytics.orders"]
     assert connector.get_schema(table_name="orders") == [
         {
@@ -410,7 +419,7 @@ def test_qualified_metadata(connector, monkeypatch, catalog_objects, target, exp
     (ddl,) = connector.get_tables_with_ddl(tables=[target])
     (sample,) = connector.get_sample_rows(tables=[target])
     for result in (ddl, sample):
-        assert (result["catalog_name"], result["database_name"], result["table_name"]) == (catalog, schema, name)
+        assert (result["catalog_name"], result["schema_name"], result["table_name"]) == (catalog, schema, name)
     assert ddl["definition"] == "CREATE TABLE expected"
     assert sample["sample_rows"].splitlines() == ["label", "expected"]
 
@@ -466,7 +475,7 @@ def test_schema_learning_returns_ddl_and_sample_rows(connector, monkeypatch, cat
 
 
 def test_legacy_hive_listing_keeps_permanent_tables_and_views(connector, monkeypatch):
-    scope = {"catalog_name": "hive_metastore", "database_name": "old`schema"}
+    scope = {"catalog_name": "hive_metastore", "schema_name": "old`schema"}
     namespace = "`hive_metastore`.`old``schema`"
     frames = {
         f"SHOW TABLES IN {namespace}": pd.DataFrame(
@@ -488,10 +497,9 @@ def test_legacy_hive_listing_keeps_permanent_tables_and_views(connector, monkeyp
     "kwargs",
     [
         {},
-        {"database_name": "analytics"},
-        {"catalog_name": "main"},
-        {"catalog_name": "main", "database_name": "analytics"},
         {"schema_name": "analytics"},
+        {"catalog_name": "main"},
+        {"catalog_name": "main", "schema_name": "analytics"},
     ],
 )
 def test_listed_names_are_always_three_part(connector, catalog_objects, kwargs):
