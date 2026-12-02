@@ -34,7 +34,9 @@ services:
       default: true
 ```
 
-Exactly one connection target is required: `service_name` (recommended, addresses a PDB/service), `sid` (legacy environments) or `dsn` (TNS alias). `database` is accepted as a compatibility alias for `service_name`.
+Exactly one connection target is required: `service_name` (recommended, addresses a PDB/service), `sid` (legacy environments) or `dsn` (TNS alias, Easy Connect string or full descriptor). `database` is accepted as a compatibility alias for `service_name`.
+
+For DSN connections, the adapter applies `timeout_seconds` to TCP connection setup and disables automatic connection retries. DSNs with conflicting TCP timeout or retry settings require python-oracledb 2.3 or later.
 
 The service/PDB is a connection target only — SQL object identifiers are `SCHEMA.TABLE`. The default schema is the configured `schema`, otherwise the connecting user's schema.
 

@@ -3,6 +3,7 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 import re
+from functools import partial
 from typing import Any, Dict, List, Optional, Set, Union, override
 
 from sqlalchemy import text
@@ -39,6 +40,26 @@ def _get_metadata_view(table_type: TABLE_TYPE) -> Dict[str, str]:
     return _METADATA_VIEWS[table_type]
 
 
+def _dsn_connection_parameters(dsn: str, timeout_seconds: int) -> dict[str, Any]:
+    from oracledb import ConnectParams
+
+    params = ConnectParams(tcp_connect_timeout=timeout_seconds, retry_count=0)
+    params.parse_connect_string(dsn)
+    params.set(tcp_connect_timeout=timeout_seconds, retry_count=0)
+    # Before python-oracledb 2.3, set() only updated defaults and could not
+    # override settings in a parsed descriptor.
+    for actual, expected in ((params.tcp_connect_timeout, timeout_seconds), (params.retry_count, 0)):
+        values = actual if isinstance(actual, list) else [actual]
+        if any(value != expected for value in values):
+            raise DatusDbException(
+                ErrorCode.COMMON_FIELD_INVALID,
+                "The Oracle DSN overrides the configured TCP timeout or enables retries. "
+                "Remove the conflicting DSN settings or use python-oracledb 2.3 or later.",
+            )
+    # Passing the original DSN again would reapply its timeout and retry options.
+    return {"dsn": None, "params": params}
+
+
 class OracleConnector(SQLAlchemyConnector):
     """Oracle database connector (python-oracledb Thin mode)."""
 
@@ -63,7 +84,13 @@ class OracleConnector(SQLAlchemyConnector):
         # with a plain ConnectionConfig (which lacks service_name, etc.)
         self.config = config
         self._default_schema = (config.schema_name or config.username).upper()
-        self.configure_connection(connect_args={"tcp_connect_timeout": config.timeout_seconds, "retry_count": 0})
+        dsn = (config.dsn or "").strip()
+        if dsn:
+            self.configure_connection(
+                connection_parameters=partial(_dsn_connection_parameters, dsn, config.timeout_seconds)
+            )
+        else:
+            self.configure_connection(connect_args={"tcp_connect_timeout": config.timeout_seconds, "retry_count": 0})
 
     def _create_engine(self, connection_string: str | URL, **options: Any) -> Engine:
         from sqlalchemy import event

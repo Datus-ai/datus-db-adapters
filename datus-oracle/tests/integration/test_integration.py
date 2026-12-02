@@ -47,6 +47,25 @@ def test_connection_with_dict():
             conn.close()
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("dsn_format", ["easy_connect", "descriptor"])
+def test_connection_with_dsn(config: OracleConfig, dsn_format: str):
+    if dsn_format == "easy_connect":
+        dsn = f"{config.host}:{config.port}/{config.service_name}?transport_connect_timeout=30&retry_count=2"
+    else:
+        dsn = (
+            "(DESCRIPTION=(TRANSPORT_CONNECT_TIMEOUT=30)(RETRY_COUNT=2)"
+            f"(ADDRESS=(PROTOCOL=TCP)(HOST={config.host})(PORT={config.port}))"
+            f"(CONNECT_DATA=(SERVICE_NAME={config.service_name})))"
+        )
+    settings = config.model_dump(exclude={"service_name"})
+    conn = OracleConnector({**settings, "dsn": dsn, "timeout_seconds": 7})
+    try:
+        assert conn.test_connection()
+    finally:
+        conn.close()
+
+
 # ==================== Namespace Tests ====================
 
 

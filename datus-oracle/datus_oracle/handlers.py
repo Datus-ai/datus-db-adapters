@@ -5,7 +5,7 @@
 """URI builder and context resolver for Oracle."""
 
 from typing import Optional, Tuple, Union
-from urllib.parse import quote_plus
+from urllib.parse import quote, urlencode
 
 from sqlalchemy.engine.url import URL
 
@@ -27,9 +27,13 @@ def build_oracle_uri(db_config) -> str:
     dsn = _clean_str(getattr(db_config, "dsn", None))
 
     if dsn:
-        encoded_username = quote_plus(username) if username else ""
-        encoded_password = quote_plus(password) if password else ""
-        return f"oracle+oracledb://{encoded_username}:{encoded_password}@{quote_plus(dsn)}"
+        # The URL host is not decoded, and older SQLAlchemy versions leave
+        # literal percent signs in credentials when rendering a URL object.
+        credentials = quote(username, safe="")
+        if password:
+            credentials = f"{credentials}:{quote(password, safe='')}"
+        authority = f"{credentials}@" if credentials else ""
+        return f"oracle+oracledb://{authority}?{urlencode({'dsn': dsn})}"
 
     sid = _clean_str(getattr(db_config, "sid", None))
     service_name = _clean_str(getattr(db_config, "service_name", None))
