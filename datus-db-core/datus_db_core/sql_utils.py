@@ -605,9 +605,9 @@ def parse_context_switch(sql: str, dialect: str) -> Optional[Dict[str, Any]]:
             # Unity Catalog has two namespace levels. USE CATALOG also resets
             # the active schema to default, even on an existing session.
             if kind == "CATALOG":
-                result.update(catalog_name=identifier, database_name="default", target="catalog")
+                result.update(catalog_name=identifier, schema_name="default", target="catalog")
             else:
-                result.update(catalog_name=database, database_name=identifier, target="database")
+                result.update(catalog_name=database, schema_name=identifier, target="schema")
             return result
 
         if kind == "CATALOG":

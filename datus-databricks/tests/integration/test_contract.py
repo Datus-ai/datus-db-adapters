@@ -14,12 +14,12 @@ pytestmark = pytest.mark.integration
 
 @pytest.mark.acceptance
 def test_deep_adapter_contract(connector: DatabricksConnector, config: DatabricksConfig):
-    """Cover database-qualified SELECT, quoted identifiers, typed values, and LIMIT."""
+    """Cover schema-qualified SELECT, quoted identifiers, typed values, and LIMIT."""
     suffix = uuid.uuid4().hex[:8]
     table_name = f"contract_{suffix}"
     q = connector.quote_identifier
-    database = config.schema_name
-    table_ref = f"{q(config.catalog)}.{q(database)}.{q(table_name)}"
+    schema = config.schema_name
+    table_ref = f"{q(config.catalog)}.{q(schema)}.{q(table_name)}"
 
     case = contract.TableContractCase(
         adapter_name="databricks",
@@ -76,7 +76,7 @@ def test_deep_adapter_contract(connector: DatabricksConnector, config: Databrick
             ORDER BY {q("id")}
         """,
         limit_sql=f"SELECT {q('id')} AS id_value FROM {table_ref} ORDER BY {q('id')} LIMIT 1",
-        schema_kwargs={"catalog_name": config.catalog, "database_name": database},
+        schema_kwargs={"catalog_name": config.catalog, "schema_name": schema},
         expected_columns=(
             "id",
             "Mixed Case",

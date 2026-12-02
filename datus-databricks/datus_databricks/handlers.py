@@ -44,7 +44,7 @@ def build_databricks_uri(db_config) -> str:
     """Build a stable datasource URI without embedding credentials."""
     host = _config_value(db_config, "host")
     catalog = _config_value(db_config, "catalog")
-    schema = _config_value(db_config, "database", "schema_name", "schema")
+    schema = _config_value(db_config, "schema_name", "schema")
     if not host:
         raise ValueError("Databricks host is required")
     query = {"http_path": _http_path(db_config)}
@@ -61,13 +61,13 @@ def build_databricks_uri(db_config) -> str:
 
 
 def resolve_databricks_context(db_config, uri: str) -> Tuple[str, str, str, str]:
-    """Resolve ``(db_type, catalog, schema, unused)`` for Datus."""
+    """Resolve ``(db_type, catalog, unused, schema)`` for Datus."""
     parsed = urlsplit(uri or "")
     # Keep the empty catalog slot in //schema.
     catalog_path, _, schema_path = parsed.path.removeprefix("/").partition("/")
     catalog = unquote(catalog_path) or _config_value(db_config, "catalog")
-    schema = unquote(schema_path) or _config_value(db_config, "database", "schema_name", "schema")
-    return "databricks", catalog, schema, ""
+    schema = unquote(schema_path) if parsed.path else _config_value(db_config, "schema_name", "schema")
+    return "databricks", catalog, "", schema
 
 
 def parse_databricks_identifier(full_table_name: str) -> Dict[str, str]:
@@ -80,7 +80,7 @@ def parse_databricks_identifier(full_table_name: str) -> Dict[str, str]:
         raise ValueError(f"Invalid Databricks table identifier: {full_table_name}")
     result["table_name"] = parts[-1]
     if len(parts) >= 2:
-        result["database_name"] = parts[-2]
+        result["schema_name"] = parts[-2]
     if len(parts) == 3:
         result["catalog_name"] = parts[0]
     return result
@@ -92,29 +92,28 @@ def _split_identifier(identifier: str) -> list[str]:
         return []
     parts: list[str] = []
     current: list[str] = []
-    quoted = False
+    delimiter = None
     index = 0
     while index < len(text):
         char = text[index]
-        if char == "`":
-            if quoted and index + 1 < len(text) and text[index + 1] == "`":
-                current.append("`")
+        if delimiter and char == delimiter:
+            if index + 1 < len(text) and text[index + 1] == delimiter:
+                current.append(char)
                 index += 2
                 continue
-            quoted = not quoted
-            index += 1
-            continue
-        if char == "." and not quoted:
+            delimiter = None
+        elif delimiter is None and (char == "`" or (char == '"' and not "".join(current).strip())):
+            delimiter = char
+        elif char == "." and delimiter is None:
             value = "".join(current).strip()
             if not value:
                 raise ValueError(f"Invalid Databricks table identifier: {identifier}")
             parts.append(value)
             current = []
-            index += 1
-            continue
-        current.append(char)
+        else:
+            current.append(char)
         index += 1
-    if quoted:
+    if delimiter:
         raise ValueError(f"Invalid Databricks table identifier: {identifier}")
     value = "".join(current).strip()
     if not value:

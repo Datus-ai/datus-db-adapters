@@ -7,7 +7,7 @@ description: Generate Databricks SQL Warehouse queries with catalog-aware identi
 
 ## Resolve names from the datasource
 
-Use table and column names from metadata. A relation can be `catalog.schema.table`, `schema.table`, or a bare table in the current schema. In Datus metadata tools, put the Databricks schema in the database argument and leave the extra schema level empty. If catalog or schema is omitted, use the warehouse session defaults. Query `SELECT current_catalog(), current_schema()` when the actual defaults matter.
+Use table and column names from metadata. A relation can be `catalog.schema.table`, `schema.table`, or a bare table in the current schema. In Datus metadata tools, pass the Databricks schema as schema_name and leave database empty. If catalog or schema is omitted, use the warehouse session defaults. Query `SELECT current_catalog(), current_schema()` when the actual defaults matter.
 
 Quote each identifier component separately with backticks, as in `` `sales-prod`.`reporting`.`orders` ``. Double an embedded backtick inside a delimited identifier. Use single quotes for string values. Preserve a metadata-provided catalog, including `hive_metastore` for legacy tables.
 
