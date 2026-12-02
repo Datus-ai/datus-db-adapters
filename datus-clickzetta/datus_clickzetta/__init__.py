@@ -4,6 +4,7 @@
 
 from .config import ClickZettaConfig
 from .connector import ClickZettaConnector
+from .skills import get_clickzetta_sql_generation_notes
 
 __version__ = "0.1.0"
 __all__ = ["ClickZettaConnector", "ClickZettaConfig", "register"]
@@ -54,4 +55,5 @@ def register():
         clickzetta_factory,
         config_class=ClickZettaConfig,
         capabilities={"database", "schema"},
+        sql_generation_notes=get_clickzetta_sql_generation_notes,
     )

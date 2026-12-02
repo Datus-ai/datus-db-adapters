@@ -4,6 +4,7 @@
 
 from .config import TrinoConfig
 from .connector import TrinoConnector
+from .skills import get_trino_sql_generation_notes
 
 __version__ = "0.1.4"
 __all__ = ["TrinoConnector", "TrinoConfig", "register"]
@@ -23,4 +24,5 @@ def register():
         uri_builder=build_trino_uri,
         context_resolver=resolve_trino_context,
         identifier_parser=parse_trino_identifier,
+        sql_generation_notes=get_trino_sql_generation_notes,
     )

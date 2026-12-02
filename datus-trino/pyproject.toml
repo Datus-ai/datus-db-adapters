@@ -37,6 +37,9 @@ Issues = "https://github.com/Datus-ai/datus-db-adapters/issues"
 [project.entry-points."datus.adapters"]
 trino = "datus_trino:register"
 
+[project.entry-points."datus.skills"]
+trino = "datus_trino.skills:get_skills_dir"
+
 [tool.uv.sources]
 datus-db-core = { workspace = true }
 datus-sqlalchemy = { workspace = true }

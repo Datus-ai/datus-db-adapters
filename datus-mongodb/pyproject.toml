@@ -13,6 +13,9 @@ sql = ["pyarrow>=14.0.0", "pandas>=2.1.4"]
 [project.entry-points."datus.adapters"]
 mongodb = "datus_mongodb:register"
 
+[project.entry-points."datus.skills"]
+mongodb = "datus_mongodb.skills:get_skills_dir"
+
 [tool.uv.sources]
 datus-db-core = {workspace = true}
 
@@ -23,6 +26,7 @@ build-backend = "maturin"
 [tool.maturin]
 module-name = "datus_mongodb._mongosql"
 locked = true
+include = ["datus_mongodb/skills/db-mongodb-sql/*.md", "datus_mongodb/skills/db-mongodb-sql/references/*.md"]
 
 [tool.pytest.ini_options]
 markers = [

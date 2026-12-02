@@ -4,6 +4,7 @@
 from datus_db_core import connector_registry
 
 from .connector import MongoDBConfig, MongoDBConnector
+from .skills import get_mongodb_sql_generation_notes
 
 __all__ = ["MongoDBConfig", "MongoDBConnector", "register"]
 
@@ -16,4 +17,5 @@ def register() -> None:
         display_name="MongoDB",
         capabilities={"database"},
         parser_dialect="postgres",
+        sql_generation_notes=get_mongodb_sql_generation_notes,
     )
