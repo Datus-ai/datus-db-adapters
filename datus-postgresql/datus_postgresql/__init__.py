@@ -4,6 +4,7 @@
 
 from .config import PostgreSQLConfig
 from .connector import PostgreSQLConnector
+from .skills import get_postgresql_sql_generation_notes
 
 __version__ = "0.1.0"
 __all__ = ["PostgreSQLConnector", "PostgreSQLConfig", "register"]
@@ -22,4 +23,5 @@ def register():
         capabilities={"database", "schema"},
         uri_builder=build_postgresql_uri,
         context_resolver=resolve_postgresql_context,
+        sql_generation_notes=get_postgresql_sql_generation_notes,
     )
