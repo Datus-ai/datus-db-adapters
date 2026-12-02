@@ -4,6 +4,7 @@
 
 from .config import ClickHouseConfig
 from .connector import ClickHouseConnector
+from .skills import get_clickhouse_sql_generation_notes
 
 __version__ = "0.1.4"
 __all__ = ["ClickHouseConnector", "ClickHouseConfig", "register"]
@@ -22,4 +23,5 @@ def register():
         capabilities={"database"},
         uri_builder=build_clickhouse_uri,
         context_resolver=resolve_clickhouse_context,
+        sql_generation_notes=get_clickhouse_sql_generation_notes,
     )

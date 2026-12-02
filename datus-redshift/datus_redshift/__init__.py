@@ -9,6 +9,7 @@ other database operations.
 # Import our configuration and connector classes
 from .config import RedshiftConfig
 from .connector import RedshiftConnector
+from .skills import get_redshift_sql_generation_notes
 
 # Version of this adapter
 __version__ = "0.1.0"
@@ -32,4 +33,5 @@ def register():
         RedshiftConnector,
         config_class=RedshiftConfig,
         capabilities={"database", "schema"},
+        sql_generation_notes=get_redshift_sql_generation_notes,
     )

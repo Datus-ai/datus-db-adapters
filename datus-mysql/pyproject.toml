@@ -36,6 +36,9 @@ Issues = "https://github.com/Datus-ai/datus-db-adapters/issues"
 [project.entry-points."datus.adapters"]
 mysql = "datus_mysql:register"
 
+[project.entry-points."datus.skills"]
+mysql = "datus_mysql.skills:get_skills_dir"
+
 [tool.uv.sources]
 datus-db-core = { workspace = true }
 datus-sqlalchemy = { workspace = true }

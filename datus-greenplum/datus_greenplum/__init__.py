@@ -4,6 +4,7 @@
 
 from .config import GreenplumConfig
 from .connector import GreenplumConnector
+from .skills import get_greenplum_sql_generation_notes
 
 __version__ = "0.1.0"
 __all__ = ["GreenplumConnector", "GreenplumConfig", "register"]
@@ -22,4 +23,5 @@ def register():
         capabilities={"database", "schema"},
         uri_builder=build_greenplum_uri,
         context_resolver=resolve_greenplum_context,
+        sql_generation_notes=get_greenplum_sql_generation_notes,
     )
