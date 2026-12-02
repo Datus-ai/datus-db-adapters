@@ -33,6 +33,11 @@ _SYSTEM_NAMESPACES = {"information_schema", "sys"}
 _HIVE_CATALOGS = {"hive_metastore", "spark_catalog"}
 
 
+def _validate_database_name(database_name: str) -> None:
+    if database_name:
+        raise ValueError("Databricks does not support database_name. Use schema_name instead.")
+
+
 def _profile_config(profile: str, host: str):
     """Load a Databricks CLI profile. The token stays in the CLI cache."""
     from databricks.sdk.core import Config
@@ -194,15 +199,18 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, SchemaNamesp
 
     @override
     def switch_context(self, catalog_name: str = "", database_name: str = "", schema_name: Optional[str] = None):
+        _validate_database_name(database_name)
         schema = "default" if schema_name == "" else self._scope_schema(catalog_name, schema_name or "")
         super().switch_context(catalog_name=catalog_name, schema_name=schema)
 
     @override
     def _conn(self, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
+        _validate_database_name(database_name)
         return super()._conn(catalog_name=catalog_name, schema_name=self._scope_schema(catalog_name, schema_name))
 
     @override
     def do_switch_context(self, conn, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
+        _validate_database_name(database_name)
         catalog = self._effective_catalog(catalog_name)
         schema = self._scope_schema(catalog, schema_name)
         # A physical connection can return from another request's namespace.
@@ -242,6 +250,7 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, SchemaNamesp
         return self._object_identifier(catalog, schema, name)
 
     def _resolve_table(self, table_name: str, catalog_name: str, database_name: str, schema_name: str):
+        _validate_database_name(database_name)
         parsed = parse_databricks_identifier(table_name)
         catalog = self._effective_catalog(parsed["catalog_name"] or catalog_name)
         schema = self._scope_schema(catalog, parsed["schema_name"] or schema_name)
@@ -276,6 +285,7 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, SchemaNamesp
 
     @override
     def get_schemas(self, catalog_name: str = "", database_name: str = "", include_sys: bool = False) -> List[str]:
+        _validate_database_name(database_name)
         catalog = self._effective_catalog(catalog_name)
         sql = f"SHOW SCHEMAS IN {self.quote_identifier(catalog)}" if catalog else "SHOW SCHEMAS"
         names = self._names(self._execute_pandas(sql), "databaseName", "namespace")
@@ -302,6 +312,7 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, SchemaNamesp
         return ".".join(self.quote_identifier(p) if "." in p or "`" in p or '"' in p else p for p in parts if p)
 
     def _list_objects(self, kind: str, catalog_name: str, database_name: str, schema_name: str) -> List[str]:
+        _validate_database_name(database_name)
         catalog = self._effective_catalog(catalog_name)
         schema = self._scope_schema(catalog, schema_name)
         if not catalog or catalog.casefold() in _HIVE_CATALOGS:
@@ -349,6 +360,7 @@ class DatabricksConnector(SQLAlchemyConnector, CatalogSupportMixin, SchemaNamesp
         table_name: str = "",
     ) -> List[Dict[str, Any]]:
         if not table_name:
+            _validate_database_name(database_name)
             return []
         full_name = self.full_name(catalog_name, database_name, schema_name, table_name)
         frame = self._execute_pandas(f"DESCRIBE TABLE {full_name}")

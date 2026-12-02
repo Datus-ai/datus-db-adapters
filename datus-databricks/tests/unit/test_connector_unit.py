@@ -174,6 +174,23 @@ def test_names_and_quoting(connector):
     assert connector.default_catalog() == "main"
 
 
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda c: c.switch_context(database_name="sales", schema_name=""),
+        lambda c: c.do_switch_context(MagicMock(), database_name="sales"),
+        lambda c: c.get_schemas(database_name="sales"),
+        lambda c: c.get_tables(database_name="sales", schema_name="analytics"),
+        lambda c: c.full_name(database_name="sales", table_name="main.analytics.orders"),
+    ],
+    ids=["switch-context", "apply-session-context", "schemas", "tables", "qualified-name"],
+)
+def test_database_override_is_rejected_before_namespace_lookup(connector, monkeypatch, operation):
+    monkeypatch.setattr(connector, "_ensure_engine", lambda: pytest.fail("unexpected warehouse access"))
+    with pytest.raises(ValueError, match="database_name.*schema_name"):
+        operation(connector)
+
+
 @pytest.mark.parametrize("catalog,schema", [("main", "analytics"), ("main", None), (None, "analytics"), (None, None)])
 def test_checkout_restores_default_namespace_on_reuse(catalog, schema, monkeypatch):
     from sqlalchemy import create_engine, event
@@ -221,6 +238,13 @@ def test_checkout_restores_default_namespace_on_reuse(catalog, schema, monkeypat
         assert connector.full_name(table_name="orders") == f"`{server_catalog}`.`{server_schema}`.`orders`"
         with connector._conn(catalog_name="system"):
             assert state == {"CATALOG": "system", "SCHEMA": "default"}
+        with engine.begin() as setup:
+            setup.exec_driver_sql("CREATE TABLE orders (id INTEGER)")
+            setup.exec_driver_sql("INSERT INTO orders VALUES (1)")
+        rejected = connector.execute_update("UPDATE orders SET id = 2", database_name="sales")
+        with engine.connect() as check:
+            assert check.exec_driver_sql("SELECT id FROM orders").scalar_one() == 1
+        assert not rejected.success and "schema_name" in rejected.error
         # Agent supplies the per-turn selection as schema_name.
         connector.switch_context(schema_name="selected")
         assert connector.full_name(table_name="orders") == f"`{server_catalog}`.`selected`.`orders`"
