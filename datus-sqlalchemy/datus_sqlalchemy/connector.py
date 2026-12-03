@@ -8,7 +8,7 @@ from contextlib import contextmanager, nullcontext
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, override
 
 from pandas import DataFrame
-from pyarrow import Table
+from pyarrow import Table, nulls
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import URL, Connection, Engine, ExceptionContext, Inspector, make_url
 from sqlalchemy.exc import (
@@ -538,19 +538,23 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
                 if not self.supports_query_timeout_override:
                     raise ValueError(f"{self.dialect} does not support a per-query timeout override")
                 options["query_timeout_seconds"] = query_timeout_seconds
+            empty_columns: list[str] = []
+            if result_format != "list":
+                options["empty_columns"] = empty_columns
             result = self._execute_query(
                 sql, catalog_name=catalog_name, database_name=database_name, schema_name=schema_name, **options
             )
             row_count = len(result)
 
             # Format result based on requested format
-            if result_format == "csv":
-                df = DataFrame(result)
-                result = df.to_csv(index=False)
+            if result_format in ("csv", "pandas"):
+                df = DataFrame(result, columns=empty_columns or None)
+                result = df.to_csv(index=False) if result_format == "csv" else df
             elif result_format == "arrow":
-                result = Table.from_pylist(result)
-            elif result_format == "pandas":
-                result = DataFrame(result)
+                if result:
+                    result = Table.from_pylist(result)
+                else:
+                    result = Table.from_arrays([nulls(0) for _ in empty_columns], names=empty_columns)
 
             return ExecuteSQLResult(
                 success=True,
@@ -571,8 +575,9 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         schema_name: str = "",
         *,
         query_timeout_seconds: int | None = None,
+        empty_columns: list[str] | None = None,
     ) -> List[Dict[str, Any]]:
-        """Internal query execution returning list of dicts."""
+        """Return row dictionaries and, for an empty result, fill the requested column names."""
         if query_timeout_seconds is not None:
             from datus_db_core.query_timeout import validate_select_query_for_timeout
 
@@ -601,6 +606,8 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
                 with scope:
                     result = conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
                     rows = result.fetchall()
+                    if not rows and empty_columns is not None:
+                        empty_columns.extend(result.keys())
                 return [row._asdict() for row in rows]
         except DatusDbException:
             raise
@@ -722,9 +729,15 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         self, sql: str, catalog_name: str = "", database_name: str = "", schema_name: str = ""
     ) -> DataFrame:
         """Internal pandas execution."""
-        return DataFrame(
-            self._execute_query(sql, catalog_name=catalog_name, database_name=database_name, schema_name=schema_name)
+        empty_columns: list[str] = []
+        rows = self._execute_query(
+            sql,
+            catalog_name=catalog_name,
+            database_name=database_name,
+            schema_name=schema_name,
+            empty_columns=empty_columns,
         )
+        return DataFrame(rows, columns=empty_columns or None)
 
     def execute_csv(
         self, sql: str, catalog_name: str = "", database_name: str = "", schema_name: str = ""
