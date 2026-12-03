@@ -58,6 +58,39 @@ def test_query_preserves_sql_literals(connector, payload, result_format):
     assert rows == [{"payload": payload}]
 
 
+@pytest.mark.parametrize(
+    "method, result_format",
+    [
+        ("execute_query", "arrow"),
+        ("execute_query", "pandas"),
+        ("execute_query", "csv"),
+        ("execute_query", "list"),
+        ("execute_pandas", "pandas"),
+        ("execute_csv", "csv"),
+    ],
+)
+def test_empty_query_preserves_projection(connector, method, result_format):
+    sql = "SELECT 2 AS metric_value, 1 AS metric_time WHERE 1 = 0"
+    columns = ["metric_value", "metric_time"]
+    if method == "execute_query":
+        result = connector.execute_query(sql, result_format=result_format)
+    else:
+        result = getattr(connector, method)(sql)
+
+    assert result.success, result.error
+    assert result.row_count == 0
+    if result_format == "arrow":
+        assert result.sql_return.column_names == columns
+        assert result.sql_return.num_rows == 0
+    elif result_format == "pandas":
+        assert list(result.sql_return.columns) == columns
+        assert len(result.sql_return) == 0
+    elif result_format == "csv":
+        assert list(csv.reader(io.StringIO(result.sql_return))) == [columns]
+    else:
+        assert result.sql_return == []
+
+
 @pytest.mark.parametrize("method", ["execute_pandas", "execute_csv", "execute_arrow", "execute_csv_iterator"])
 def test_specialized_read_methods_preserve_literals(connector, method):
     payload = '{"n":10,"active":true,"empty":null,"note":"50% :name"}'
