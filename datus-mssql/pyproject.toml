@@ -5,7 +5,7 @@ description = "Microsoft SQL Server adapter for Datus"
 readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "Apache-2.0"}
-dependencies = ["datus-db-core>=0.1.12", "datus-sqlalchemy>=0.1.14", "pyodbc>=5.2,<6"]
+dependencies = ["datus-db-core>=0.1.13", "datus-sqlalchemy>=0.1.14", "pyodbc>=5.2,<6"]
 
 [project.entry-points."datus.adapters"]
 mssql = "datus_mssql:register"
