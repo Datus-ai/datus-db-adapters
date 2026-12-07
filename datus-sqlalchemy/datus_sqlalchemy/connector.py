@@ -488,8 +488,13 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
                 message_args["operation"] = operation
                 return DatusDbException(ErrorCode.DB_PERMISSION_DENIED, message_args=message_args)
 
-            # Connection errors
-            if any(kw in error_msg_lower for kw in ["connection refused", "connection failed", "unable to open"]):
+            # libpq can report certificate errors while opening a connection.
+            certificate_error = "certificate verify failed" in error_msg_lower or (
+                "server certificate" in error_msg_lower and "does not match host name" in error_msg_lower
+            )
+            if certificate_error or any(
+                kw in error_msg_lower for kw in ["connection refused", "connection failed", "unable to open"]
+            ):
                 return DatusDbException(ErrorCode.DB_CONNECTION_FAILED, message_args=message_args)
 
             return DatusDbException(ErrorCode.DB_EXECUTION_ERROR, message_args=message_args)
