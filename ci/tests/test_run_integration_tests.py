@@ -10,7 +10,6 @@ import pytest
 CI_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = CI_ROOT.parent
 RUNNER = CI_ROOT / "run-integration-tests.sh"
-GAUSSDB_DEFINITION = CI_ROOT / "integration" / "adapters" / "gaussdb.sh"
 DORIS_DEFINITION = CI_ROOT / "integration" / "adapters" / "doris.sh"
 
 
@@ -60,21 +59,6 @@ def test_mongodb_compose_uses_the_same_credentials_for_container_and_client() ->
         timeout=10,
     )
     assert result.stdout.splitlines() == ["compose_user", "compose_password"]
-
-
-def test_gaussdb_client_ca_files_are_private_before_export() -> None:
-    source = GAUSSDB_DEFINITION.read_text(encoding="utf-8")
-
-    trusted_copy = source.index(
-        'docker_compose -f "$ADAPTER_COMPOSE" cp gaussdb:/gaussdb-tls/ca.crt "$GAUSSDB_TLS_HOST_DIR/ca.crt"'
-    )
-    untrusted_copy = source.index(
-        'docker_compose -f "$ADAPTER_COMPOSE" cp gaussdb:/gaussdb-tls/wrong-ca.crt "$GAUSSDB_TLS_HOST_DIR/wrong-ca.crt"'
-    )
-    private_permissions = source.index('chmod 0600 "$GAUSSDB_TLS_HOST_DIR/ca.crt" "$GAUSSDB_TLS_HOST_DIR/wrong-ca.crt"')
-    trusted_export = source.index('export GAUSSDB_SSLROOTCERT="$GAUSSDB_TLS_HOST_DIR/ca.crt"')
-
-    assert max(trusted_copy, untrusted_copy) < private_permissions < trusted_export
 
 
 def test_runner_target_list_matches_impact_manifest() -> None:

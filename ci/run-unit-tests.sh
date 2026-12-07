@@ -29,9 +29,7 @@ PACKAGE_SPECS=(
   "datus-oracle:datus-oracle/tests/unit"
   "datus-hana:datus-hana/tests/unit"
   "datus-mongodb:datus-mongodb/tests/unit"
-  "datus-gaussdb:datus-gaussdb/tests/unit"
   "datus-bigquery:datus-bigquery/tests/unit"
-  "datus-dws:datus-dws/tests/unit"
   "datus-databricks:datus-databricks/tests/unit"
 )
 

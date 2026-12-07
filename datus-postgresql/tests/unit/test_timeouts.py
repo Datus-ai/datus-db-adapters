@@ -350,8 +350,6 @@ def test_connector_timeout_wiring_in_base_and_database_engines(overrides, expect
         ({}, "postgresql", True),
         ({}, "greenplum", True),
         ({"aurora": True, "sslrootcert": "/tmp/ca.pem"}, "postgresql", False),
-        ({}, "dws", False),
-        ({}, "gaussdb", False),
         ({}, "hologres", False),
     ],
 )

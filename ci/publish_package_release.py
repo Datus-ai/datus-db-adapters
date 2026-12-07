@@ -14,7 +14,6 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from zipfile import ZipFile
 
 from packaging.utils import canonicalize_name
 from packaging.version import Version
@@ -133,8 +132,6 @@ def validate_package(repo: Path, package: str, version: str) -> None:
 
 def build_artifacts(repo: Path, package: str, version: str) -> list[str]:
     validate_package(repo, package, version)
-    if package == "datus-gaussdb":
-        run(repo, sys.executable, "datus-gaussdb/scripts/fetch_vendor_libpq.py", "--arch", "all")
 
     release_dir = repo / "dist" / "release" / package
     if release_dir.exists():
@@ -142,23 +139,6 @@ def build_artifacts(repo: Path, package: str, version: str) -> list[str]:
     run(repo, "uv", "build", "--package", package, "--out-dir", str(release_dir))
     artifacts = distribution_files(release_dir, package)
     run(repo, sys.executable, "-m", "twine", "check", *artifacts)
-
-    if package == "datus-gaussdb":
-        required = {
-            f"datus_gaussdb/_vendor/{arch}/{filename}"
-            for arch in ("x86_64", "aarch64")
-            for filename in (
-                "libpq.so.5",
-                "libssl.so.1.1",
-                "libcrypto.so.1.1",
-                "MulanPSL-2.0.txt",
-                "OPENSSL-LICENSE.txt",
-            )
-        }
-        for wheel in release_dir.glob("*.whl"):
-            with ZipFile(wheel) as archive:
-                if missing := required.difference(archive.namelist()):
-                    raise ValueError(f"{wheel.name} is missing vendored files: {sorted(missing)}")
     return artifacts
 
 

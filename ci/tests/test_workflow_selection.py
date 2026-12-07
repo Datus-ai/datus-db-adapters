@@ -29,7 +29,6 @@ def test_publish_workflow_defaults_open_source_adapter_checkboxes_to_off() -> No
         "datus-clickhouse",
         "datus-doris",
         "datus-duckdb",
-        "datus-gaussdb",
         "datus-greenplum",
         "datus-hive",
         "datus-mysql",

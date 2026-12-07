@@ -6,7 +6,7 @@
 
 Table names are unqualified: callers set the target schema through the
 connector's ``schema_name`` (applied as ``SET search_path`` on every
-statement), matching the Greenplum and GaussDB adapters.
+statement), matching the Greenplum adapter.
 """
 
 from datus_db_core.testing.tpch import ROW_COUNTS, TPCH_TABLES, build_tpch_inserts

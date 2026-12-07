@@ -5,12 +5,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ADAPTER_DEFINITION_DIR="$ROOT_DIR/ci/integration/adapters"
 cd "$ROOT_DIR"
 
-ALL_ADAPTERS=(postgresql mssql mysql clickhouse starrocks doris tidb trino greenplum hive spark oracle gaussdb hana mongodb)
+ALL_ADAPTERS=(postgresql mssql mysql clickhouse starrocks doris tidb trino greenplum hive spark oracle hana mongodb)
 DOCKER_COMPOSE=()
 STARTED_ADAPTERS=()
 CURRENT_ADAPTER=""
-# shellcheck disable=SC2034  # Used by the sourced GaussDB adapter definition.
-GAUSSDB_TLS_HOST_DIR=""
 
 ADAPTER_NAME=""
 ADAPTER_PACKAGE=""
