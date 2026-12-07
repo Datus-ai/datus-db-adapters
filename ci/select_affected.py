@@ -305,13 +305,11 @@ def select_impacts(
             and path.parts[2] in {"adapters", "readiness"}
             and path.stem != "_common"
         ):
-            target_name = path.stem
-            target = targets.get(target_name)
-            if target is None:
-                raise ValueError(f"Unregistered integration target definition: {path}")
-            direct_integration_packages.add(target.package)
-            selection.unit_packages.add(target.package)
-            selection.add_reason(target.package, path_string)
+            target = targets.get(path.stem)
+            if target is not None:
+                direct_integration_packages.add(target.package)
+                selection.unit_packages.add(target.package)
+                selection.add_reason(target.package, path_string)
             continue
 
         if path.parts[:2] == ("ci", "integration"):

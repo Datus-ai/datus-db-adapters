@@ -54,7 +54,7 @@ guarantee. A socket read limit measures individual reads, so result streaming ca
 continue longer than that value. DDL/DML need their own engine-supported limits;
 the SELECT limit does not bound every operation.
 
-### PostgreSQL, Greenplum, GaussDB, DWS and Hologres
+### PostgreSQL, Greenplum and Hologres
 
 Recommended interactive fragment:
 
@@ -264,7 +264,7 @@ execution, and all result pages.
 
 | Adapter(s) | Implemented bounds |
 | --- | --- |
-| PostgreSQL, Greenplum, Hologres, DWS, GaussDB | Keep native connect timeout; add a connection-local socket deadline and `SET statement_timeout`. `read_timeout_seconds` overrides the checkout deadline, and `query_timeout_seconds` overrides the server statement limit. The default for both is `timeout_seconds` |
+| PostgreSQL, Greenplum, Hologres | Keep native connect timeout; add a connection-local socket deadline and `SET statement_timeout`. `read_timeout_seconds` overrides the checkout deadline, and `query_timeout_seconds` overrides the server statement limit. The default for both is `timeout_seconds` |
 | Hive, Spark | Construct a fresh Thrift transport with `TSocket.setTimeout(timeout_seconds * 1000)` for every physical connection, preserving NOSASL, NONE, LDAP/CUSTOM and Kerberos. Send `queryTimeout` on ExecuteStatement requests, defaulting to `timeout_seconds`; override with `query_timeout_seconds` |
 | Oracle | Pass `tcp_connect_timeout=timeout_seconds`, disable automatic connection retries, and set each connection's millisecond `call_timeout` before dialect initialization. `call_timeout_seconds` overrides the call budget. Timeout connections are invalidated |
 | ClickHouse | Pass HTTP `timeout=timeout_seconds` and server `max_execution_time=query_timeout_seconds or timeout_seconds` through the actual driver settings; invalidate the DBAPI connection after native or wrapped HTTP/socket I/O errors |
@@ -369,17 +369,7 @@ Shared helpers are tested in their owning package so per-package collection
 includes those paths. Formatting/lint and
 wheel/sdist checks are recorded separately below.
 
-GaussDB/openGauss `7.0.0-RC2.B015` could not start on the local ARM64 Docker host:
-multiple fresh initializations aborted with SIGABRT/SIGTRAP (not OOM), including
-reduced-memory settings. Logs include cgroup configuration parsing failures, but
-the root cause is not established. This is **not a passing GaussDB native test**.
-Its psycopg2 transport path separately passed four deadline/fault tests against
-real PostgreSQL; that is protocol-path coverage, not vendor compatibility proof.
-The GaussDB pg8000 path cannot use that surrogate because its vendor handshake
-rejects a PostgreSQL protocol-negotiation response. New GaussDB integration tests
-remain available for a working vendor instance.
-
-No BigQuery, ClickZetta, DWS or Hologres real-service credentials were available;
+No BigQuery, ClickZetta or Hologres real-service credentials were available;
 their final driver/client configuration is unit tested. No cloud-service live
 result is claimed. Existing Snowflake credentials were not used for this local
 validation request.
@@ -401,17 +391,14 @@ implicit BEGIN to complete first.
 A deliberately retrying connector is rejected by the database-free contract
 regression. The PostgreSQL family also checks timeout wiring through real
 connectors and dialects for default/overridden connect, read and statement limits,
-both base and per-database engines, and replacement connection callbacks. GaussDB
-covers all three dialects; its native driver boundary is stubbed when testing
-configuration without a vendor runtime.
+both base and per-database engines, and replacement connection callbacks.
 
 The strengthened tests were rerun on the same **11 real engine types**, with
 **42 targeted timeout cases passing** (33 fault-injection cases plus nine server
 or call-deadline cases). These are a targeted follow-up to the earlier 424-case
 integration run, not another full integration sweep. They exposed HTTP connection
 reuse after timeout in ClickHouse and Trino; both now invalidate native or wrapped
-socket errors. No native GaussDB or credential-dependent cloud-service validation
-has been added to the claims above.
+socket errors. This follow-up adds no credential-dependent cloud-service results.
 
 ClickZetta rejects fractional hints that the SDK would truncate to zero, plus
 NaN, infinity, booleans and malformed numeric strings. Real SDK job-request tests
@@ -432,8 +419,8 @@ both reached the independent three-second safety timeout; after it, the
 one-second lease interrupts the read, invalidates/closes the connection, releases
 the duplicated descriptor and permits recovery on a later explicit request.
 
-The follow-up passed **704 unit tests** across PostgreSQL, Greenplum, GaussDB,
-DWS, Hologres and SQLAlchemy, plus **six real PostgreSQL 16.15 timeout tests**.
+The follow-up passed **704 unit tests** across six packages and **six real
+PostgreSQL 16.15 timeout tests**.
 The latter include two new cases exercising the production Aurora writer
 validator through a fault proxy on both base and per-database engines. This is
 local PostgreSQL protocol/lifecycle coverage, not a live Aurora service test.
@@ -476,8 +463,6 @@ Prepared patch versions (not published):
 | `datus-doris` | `0.1.3` |
 | `datus-tidb` | `0.1.1` |
 | `datus-greenplum` | `0.1.5` |
-| `datus-gaussdb` | `0.1.4` |
-| `datus-dws` | `0.1.2` |
 | `datus-hologres` | `0.1.1` |
 | `datus-hive` | `0.1.4` |
 | `datus-spark` | `0.1.5` |

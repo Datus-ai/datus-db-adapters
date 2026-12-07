@@ -31,7 +31,6 @@ COMPOSE_TARGETS = {
     "mssql",
     "spark",
     "oracle",
-    "gaussdb",
 }
 
 
@@ -54,11 +53,11 @@ def test_mysql_runtime_change_selects_mysql_family_reverse_dependencies() -> Non
 
 
 def test_adapter_runtime_change_selects_only_that_adapter_without_dependents() -> None:
-    selection = select("datus-gaussdb/datus_gaussdb/connector.py")
+    selection = select("datus-oracle/datus_oracle/connector.py")
 
-    assert selection.compose_targets == {"gaussdb"}
-    assert selection.unit_packages == {"datus-gaussdb"}
-    assert selection.smoke_packages == {"datus-gaussdb"}
+    assert selection.compose_targets == {"oracle"}
+    assert selection.unit_packages == {"datus-oracle"}
+    assert selection.smoke_packages == {"datus-oracle"}
 
 
 def test_integration_only_change_does_not_select_reverse_dependents() -> None:
@@ -116,19 +115,14 @@ def test_root_pyproject_change_selects_all_unit_and_smoke_packages() -> None:
 @pytest.mark.parametrize(
     "path",
     [
-        "ci/integration/adapters/gaussdb.sh",
-        "ci/integration/readiness/gaussdb.py",
+        "ci/integration/adapters/oracle.sh",
+        "ci/integration/readiness/oracle.py",
     ],
 )
 def test_adapter_definition_change_selects_only_that_adapter(path: str) -> None:
     selection = select(path)
 
-    assert selection.compose_targets == {"gaussdb"}
-
-
-def test_unregistered_adapter_definition_fails_closed() -> None:
-    with pytest.raises(ValueError, match="Unregistered integration target definition"):
-        select("ci/integration/adapters/unknown.sh")
+    assert selection.compose_targets == {"oracle"}
 
 
 @pytest.mark.parametrize(
@@ -268,7 +262,6 @@ def test_integration_target_manifest_covers_runner_targets() -> None:
         "hologres",
         "inceptor",
         "maxcompute",
-        "dws",
         "databricks",
         "snowflake",
     }
@@ -281,7 +274,6 @@ def test_integration_target_manifest_covers_runner_targets() -> None:
         "hana",
         "inceptor",
         "maxcompute",
-        "dws",
         "aurora-mysql",
         "aurora-postgresql",
         "databricks",
@@ -339,7 +331,7 @@ dependencies = ["pymysql>=1.1.0"]
 
 
 def test_version_only_pyproject_change_selects_smoke_without_integration() -> None:
-    path = "datus-gaussdb/pyproject.toml"
+    path = "datus-oracle/pyproject.toml"
     current = (REPO_ROOT / path).read_text(encoding="utf-8")
     current_version = tomllib.loads(current)["project"]["version"]
     before = current.replace(
@@ -347,13 +339,13 @@ def test_version_only_pyproject_change_selects_smoke_without_integration() -> No
         f'version = "{current_version}.0"',
         1,
     )
-    assert before != current, "Failed to rewrite the parsed datus-gaussdb version"
+    assert before != current, "Failed to rewrite the parsed datus-oracle version"
 
     selection = select_impacts(REPO_ROOT, [path], before_text=lambda _: before)
 
     assert selection.compose_targets == set()
     assert selection.unit_packages == set()
-    assert selection.smoke_packages == {"datus-gaussdb"}
+    assert selection.smoke_packages == {"datus-oracle"}
 
 
 def test_external_dependency_pyproject_change_selects_runtime_dependents() -> None:

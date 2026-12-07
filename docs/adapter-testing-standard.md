@@ -112,7 +112,7 @@ construction and dialect translation active, and mock only the DBAPI connection
 boundary. Cover each affected driver's timeout/TLS arguments, path and inline PEM
 CA inputs where supported, and both base and per-database engines where present.
 Mocking a base initializer or checking only the URL misses parameters overwritten
-later by SQLAlchemy `connect_args` (Aurora review regressions in GaussDB/DWS).
+later by SQLAlchemy `connect_args`.
 
 Timeout changes must verify default and overridden bounds at the final driver
 boundary, including all derived adapters. Reject values that silently disable
@@ -243,7 +243,7 @@ against a live engine (docker-compose or cloud). Split by topic — do NOT write
 
 - `test_connection.py` — config object path, dict path, context manager
 - `test_contract.py` — **mandatory**, see below
-- `test_sql_execution.py` — SELECT / EXPLAIN / INSERT / UPDATE / DELETE round-trips; bad SQL returns `success is False`; a non-ASCII round-trip — DML-capable adapters insert a CJK string and select it back asserting exact equality; read-only engines/catalogs (the `SelectContractCase` kind) select a CJK literal instead (e.g. `SELECT '数据' AS cjk_value`) and assert it survives the result path unchanged. Charset bugs have shipped, e.g. GaussDB GBK/UTF8 `b7759be`
+- `test_sql_execution.py` — SELECT / EXPLAIN / INSERT / UPDATE / DELETE round-trips; bad SQL returns `success is False`; a non-ASCII round-trip — DML-capable adapters insert a CJK string and select it back asserting exact equality; read-only engines/catalogs (the `SelectContractCase` kind) select a CJK literal instead (e.g. `SELECT '数据' AS cjk_value`) and assert it survives the result path unchanged.
 - `test_metadata_retrieval.py` — `get_tables` / `get_views` / `get_schema` / `get_sample_rows`, exact-compare against objects created by a conftest fixture
 - `test_tpch.py` — table list, parametrized row counts, JOIN, aggregation, `csv`/`arrow`/`pandas` result formats
 - `test_catalog_operations.py`, `test_materialized_views.py` — only if the engine supports them
@@ -251,7 +251,7 @@ against a live engine (docker-compose or cloud). Split by topic — do NOT write
 ### conftest.py structure
 
 Document every env var in the module docstring as a table (see
-`datus-gaussdb/tests/integration/conftest.py` for the best example). Standard fixtures:
+`datus-postgresql/tests/integration/conftest.py` for an example). Standard fixtures:
 
 - `config` (function) — built from `<ADAPTER>_*` env vars (`<ADAPTER>_HOST/PORT/USER/PASSWORD/
   DATABASE`, plus `_CATALOG`/`_SCHEMA` where relevant) with localhost defaults matching the
@@ -413,7 +413,7 @@ Single standard for the whole repo:
 - Connection failure at session setup → `pytest.skip(f"<Engine> not available: {e}")` — acceptable.
 - Anything after a successful connection (CREATE, INSERT, fixture provisioning) fails → **raise
   `RuntimeError`, never skip**. A green run must mean the adapter works, not that setup limped
-  through. The load-bearing pattern (`datus-gaussdb/tests/integration/conftest.py`):
+  through. For example:
 
   ```python
   @pytest.fixture(scope="session")
@@ -538,7 +538,7 @@ Steps to register `datus-<name>`:
    read, using the compose host ports) and a readiness probe in `ci/integration/readiness/<name>.py`
    (reuse `_common.py`; a plain connector-connect probe is the default).
 4. **Cloud targets**: add a reusable workflow `.github/workflows/<name>-cloud-tests.yml` called
-   from `test.yml` with scoped secrets (follow `dws-cloud-tests.yml`).
+   from `test.yml` with scoped secrets (follow `bigquery-cloud-tests.yml`).
 
 Every adapter README needs a Testing section: `docker compose up -d` (or required env vars for
 cloud), the two pytest commands (unit / integration), and `scripts/init_tpch_data.py` usage.

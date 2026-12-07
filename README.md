@@ -32,9 +32,7 @@ Plugin Adapters (Independent packages, install as needed)
 │   ├── datus-hologres
 │   ├── datus-doris
 │   ├── datus-tidb
-│   ├── datus-oracle
-│   ├── datus-gaussdb
-│   └── datus-dws
+│   └── datus-oracle
 │
 └── Native SDK Adapters
     ├── datus-athena
@@ -197,25 +195,7 @@ pip install datus-oracle
 
 ---
 
-### 10. datus-gaussdb
-GaussDB / openGauss adapter (PostgreSQL wire protocol).
-
-**Installation**:
-```bash
-pip install datus-gaussdb
-```
-
-**Features**:
-- Official `gaussdb` driver on Linux (sha256, md5, and sm3 authentication)
-- Pure-Python `pg8000` driver on macOS and any platform (sha256 and md5 authentication)
-- Optional `psycopg2` driver escape hatch for md5-authenticated servers
-- TLS modes through `verify-full`, with `verify-ca` recommended for production
-- Database and schema namespace support with PostgreSQL-compatible SQL execution
-- Ephemeral Docker TLS integration coverage against an openGauss instance
-
----
-
-### 11. datus-tidb
+### 10. datus-tidb
 TiDB adapter (MySQL wire protocol).
 
 **Installation**:
@@ -232,26 +212,7 @@ pip install datus-tidb
 
 ---
 
-### 12. datus-dws
-Huawei Cloud GaussDB(DWS) adapter (PostgreSQL wire protocol, MPP warehouse).
-
-**Installation**:
-```bash
-pip install datus-dws
-```
-
-**Features**:
-- Inherits the psycopg2 transport from `datus-postgresql`; no dialect or driver of its own
-- Native `pg_get_tabledef()` DDL preserving orientation, compression, and all three distribution forms
-- Strips cluster-specific `TO GROUP` and `TABLESPACE` clauses for migration targets
-- ORA/TD/MySQL compatibility-mode probing, with ORA's empty-string and division semantics surfaced in migration notes
-- DWS system schema filtering (`cstore`, `sys`, `pg_recyclebin`, `dbms_*`, `utl_*`)
-- Adapter-packaged DWS SQL skill covering the silently-wrong ORA-mode constructs
-- Independent ORA/TD/MySQL cloud integration jobs on a real DWS cluster
-
----
-
-### 13. datus-athena
+### 11. datus-athena
 Amazon Athena adapter using the official AWS boto3 SDK.
 
 **Installation**:

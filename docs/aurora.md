@@ -16,8 +16,6 @@ pip install 'datus-mysql[aws]'       # or 'datus-postgresql[aws]'
 These changes require the matching workspace packages: `datus-db-core` 0.1.8,
 `datus-sqlalchemy` 0.1.10, `datus-mysql` 0.1.9 / `datus-postgresql` 0.1.10.
 Publish core, SQLAlchemy, then the adapters before installing from PyPI.
-Environments also using GaussDB must update `datus-gaussdb` to 0.1.3 or later;
-that release maps the shared connection timeout to pg8000's native `timeout`.
 
 Example Datus Agent configuration (adapter-specific fields travel through
 `DbConfig.extra`; no Aurora-specific Agent dispatch is required):
@@ -378,10 +376,7 @@ Cloud CI still requires its own provisioning workflow and scoped credentials.
 
 PostgreSQL-family TLS and timeout settings now enter the shared engine path as
 URL defaults, before the selected dialect translates them. Existing URL options
-retain precedence, preserving DWS's materialized CA path. GaussDB's dialect maps
-`connect_timeout` to pg8000's numeric `timeout`; CA inputs continue through its
-existing libpq-path or pg8000-SSLContext conversion. This requires the GaussDB
-0.1.3 update in environments that also use that adapter.
+retain precedence.
 
 Regression tests reproduced the previous failures and then passed with real
 connectors/engines, checking the final DBAPI arguments for base and per-database

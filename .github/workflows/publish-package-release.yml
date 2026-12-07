@@ -32,8 +32,6 @@ on:
           - datus-hologres
           - datus-oracle
           - datus-hana
-          - datus-gaussdb
-          - datus-dws
           - datus-databricks
           - datus-mongodb
       version:
@@ -60,10 +58,6 @@ on:
         default: false
       datus-duckdb:
         description: "datus-duckdb"
-        type: boolean
-        default: false
-      datus-gaussdb:
-        description: "datus-gaussdb (openGauss)"
         type: boolean
         default: false
       datus-greenplum:
