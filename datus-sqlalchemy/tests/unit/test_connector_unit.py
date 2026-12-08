@@ -392,9 +392,29 @@ def test_native_driver_timeout_reasons(reason, expected):
         (lambda: TimeoutError("Read timed out"), ErrorCode.DB_CONNECTION_TIMEOUT),
         (lambda: ValueError("unsupported timeout option"), ErrorCode.DB_CONNECTION_FAILED),
         (lambda: DatusDbException(ErrorCode.DB_AUTHENTICATION_FAILED), ErrorCode.DB_AUTHENTICATION_FAILED),
+        pytest.param(
+            lambda: sa_exc.OperationalError(
+                None,
+                None,
+                Exception(
+                    'connection to server at "db.example.test", port 5432 failed: SSL error: certificate verify failed'
+                ),
+            ),
+            ErrorCode.DB_CONNECTION_FAILED,
+            id="untrusted-certificate",
+        ),
+        pytest.param(
+            lambda: sa_exc.OperationalError(
+                None,
+                None,
+                Exception('server certificate for "server" does not match host name "db.example.test"'),
+            ),
+            ErrorCode.DB_CONNECTION_FAILED,
+            id="certificate-hostname-mismatch",
+        ),
     ],
 )
-def test_connection_probe_preserves_timeout_and_authentication_error_codes(error_factory, expected):
+def test_connection_probe_reports_specific_error_codes(error_factory, expected):
     # Collection-time exceptions retain tracebacks (and mock engines) after being raised.
     error = error_factory()
     connector = DummySQLAlchemyConnector("sqlite://", dialect="sqlite")
