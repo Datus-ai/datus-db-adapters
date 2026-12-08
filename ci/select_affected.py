@@ -16,7 +16,8 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable, Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TARGETS_FILE = REPO_ROOT / "ci" / "integration-targets.toml"
+_INTEGRATION_TARGETS_PATH = "ci/integration-targets.toml"
+TARGETS_FILE = REPO_ROOT / _INTEGRATION_TARGETS_PATH
 
 _REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9_.-]+)(\[[^]]+\])?(.*)$")
 _DOC_NAMES = frozenset({"README", "README.md", "LICENSE", "LICENSE.md", "CHANGELOG", "CHANGELOG.md"})
@@ -25,7 +26,6 @@ _GLOBAL_ALL_INTEGRATION_PATHS = frozenset(
         ".github/workflows/test.yml",
         ".github/actions/setup-uv/action.yml",
         "ci/uv_cache.py",
-        "ci/integration-targets.toml",
         "ci/select_affected.py",
     }
 )
@@ -159,6 +159,38 @@ def load_packages_without_live_targets(targets_file: Path = TARGETS_FILE) -> set
     }
 
 
+def changed_integration_targets(targets_file: Path, before_text: Callable[[str], str | None] | None) -> set[str] | None:
+    """Return changed target names, or None when full selection is needed."""
+
+    if before_text is None:
+        return None
+    try:
+        before = before_text(_INTEGRATION_TARGETS_PATH)
+        if before is None:
+            return None
+        previous = tomllib.loads(before)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+    current = tomllib.loads(targets_file.read_text(encoding="utf-8"))
+    previous_targets = previous.pop("targets", {})
+    current_targets = current.pop("targets")
+    if not isinstance(previous_targets, dict):
+        return None
+
+    for data in (previous, current):
+        data.pop("packages_without_live_targets", None)
+        options = data.get("selection")
+        if isinstance(options, dict):
+            options.pop("packages_without_live_targets", None)
+            if not options:
+                del data["selection"]
+    if previous != current:
+        return None
+
+    return {name for name, config in current_targets.items() if config != previous_targets.get(name)}
+
+
 def reverse_dependency_closure(packages: Mapping[str, WorkspacePackage], seeds: Iterable[str]) -> set[str]:
     reverse_dependencies: dict[str, set[str]] = defaultdict(set)
     for package in packages.values():
@@ -238,17 +270,27 @@ def select_impacts(
     before_text: Callable[[str], str | None] | None = None,
 ) -> ImpactSelection:
     packages = load_workspace_packages(repo_root)
-    targets = load_integration_targets(repo_root / "ci" / "integration-targets.toml")
-    packages_without_live_targets = load_packages_without_live_targets(repo_root / "ci" / "integration-targets.toml")
+    targets_file = repo_root / _INTEGRATION_TARGETS_PATH
+    targets = load_integration_targets(targets_file)
+    packages_without_live_targets = load_packages_without_live_targets(targets_file)
     selection = ImpactSelection()
     runtime_seeds: set[str] = set()
     direct_integration_packages: set[str] = set()
+    manifest_targets: set[str] = set()
     global_all_reasons: set[str] = set()
     global_compose_reasons: set[str] = set()
     targets_by_package = {target.package: target for target in targets.values()}
     for raw_path in sorted(set(changed_paths)):
         path = PurePosixPath(raw_path)
         path_string = path.as_posix()
+        if path_string == _INTEGRATION_TARGETS_PATH:
+            changed_targets = changed_integration_targets(targets_file, before_text)
+            if changed_targets is None:
+                global_all_reasons.add(path_string)
+            else:
+                manifest_targets.update(changed_targets)
+            continue
+
         if path_string in {"ci/run_tls_integration_tests.py", "ci/integration/generate_tls.py"}:
             for name in ("mssql", "mysql", "postgresql", "clickhouse", "trino"):
                 package_name = targets[name].package
@@ -374,13 +416,16 @@ def select_impacts(
         if not target.enabled:
             continue
         selected_globally = bool(global_all_reasons) or (target.kind == "compose" and bool(global_compose_reasons))
-        if selected_globally or target.package in integration_packages:
+        selected_by_manifest = target.name in manifest_targets
+        if selected_globally or selected_by_manifest or target.package in integration_packages:
             if target.kind == "compose":
                 selection.compose_targets.add(target.name)
             elif target.kind == "cloud":
                 selection.cloud_targets.add(target.name)
             else:
                 raise ValueError(f"Unknown integration target kind {target.kind!r} for {target.name}")
+            if selected_by_manifest:
+                selection.add_reason(target.package, _INTEGRATION_TARGETS_PATH)
             for reason in global_all_reasons:
                 selection.add_reason(target.package, reason)
             if target.kind == "compose":
@@ -392,7 +437,7 @@ def select_impacts(
 
 def select_all(repo_root: Path) -> ImpactSelection:
     packages = load_workspace_packages(repo_root)
-    targets = load_integration_targets(repo_root / "ci" / "integration-targets.toml")
+    targets = load_integration_targets(repo_root / _INTEGRATION_TARGETS_PATH)
     selection = ImpactSelection(
         unit_packages=set(packages),
         smoke_packages=set(packages),
