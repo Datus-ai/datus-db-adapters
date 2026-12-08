@@ -621,14 +621,19 @@ class FakeEipClient:
     def list_publicips(self, request):
         return SimpleNamespace(publicips=list(self._publicips))
 
+    def show_publicip_tags(self, request):
+        publicip = next(p for p in self._publicips if p.id == request.publicip_id)
+        return SimpleNamespace(tags=publicip.tags)
+
     def delete_publicip(self, request):
         self._publicips = [p for p in self._publicips if p.id != request.publicip_id]
         self.deleted.append(request.publicip_id)
         return SimpleNamespace()
 
 
-def publicip(address, *, ip_id="eip-1", port_id=None):
-    return SimpleNamespace(id=ip_id, public_ip_address=address, port_id=port_id)
+def publicip(address, *, ip_id="eip-1", port_id=None, owner=None):
+    tags = [SimpleNamespace(key=cluster.OWNER_TAG_KEY, value=owner)] if owner else []
+    return SimpleNamespace(id=ip_id, public_ip_address=address, port_id=port_id, tags=tags)
 
 
 @requires_sdk
@@ -747,28 +752,25 @@ def test_down_force_deletes_when_the_cluster_cannot_be_read(env, monkeypatch):
 
 @requires_sdk
 @requires_eip_sdk
-def test_release_unbound_eips_sweeps_leftovers_but_spares_attached_ones():
-    """Collects addresses no cluster points at; they carry no owner tag.
-
-    Safe because the account holds only these tests' resources — but an
-    attached address is still off limits.
-    """
+def test_release_unbound_eips_only_deletes_detached_addresses_owned_by_adapters():
     client = FakeEipClient(
         [
-            publicip("1.1.1.1", ip_id="leftover-a"),
-            publicip("2.2.2.2", ip_id="in-use", port_id="port-1"),
-            publicip("3.3.3.3", ip_id="leftover-b"),
+            publicip("1.1.1.1", ip_id="adapters", owner="datus-db-adapters"),
+            publicip("2.2.2.2", ip_id="in-use", port_id="port-1", owner="datus-db-adapters"),
+            publicip("3.3.3.3", ip_id="testkit", owner="datus-db-testkit"),
+            publicip("4.4.4.4", ip_id="untagged"),
         ]
     )
 
-    assert cluster.release_unbound_eips(client=client) == 2
-    assert sorted(client.deleted) == ["leftover-a", "leftover-b"]
+    assert cluster.release_unbound_eips(client=client) == 1
+    assert client.deleted == ["adapters"]
+    assert cluster.release_unbound_eips(client=client) == 0
 
 
 @requires_sdk
 @requires_eip_sdk
 def test_release_unbound_eips_dry_run_reports_without_deleting():
-    client = FakeEipClient([publicip("1.1.1.1", ip_id="leftover-a")])
+    client = FakeEipClient([publicip("1.1.1.1", ip_id="leftover-a", owner="datus-db-adapters")])
 
     assert cluster.release_unbound_eips(client=client, dry_run=True) == 1
     assert client.deleted == []

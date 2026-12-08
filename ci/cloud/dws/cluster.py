@@ -291,32 +291,30 @@ def release_eip(address: str, *, client=None) -> bool:
 
 
 def release_unbound_eips(*, client=None, dry_run: bool = False) -> int:
-    """Delete every unattached EIP. Returns how many.
+    """Release only unattached addresses explicitly tagged for this repository."""
 
-    Safe only because this account holds one VPC and no compute, so an
-    unattached address is always a leftover of ours — from a cancelled
-    teardown, a console delete, or a run predating the release step. If the
-    account ever hosts anything else, go back to matching by address.
-    """
-
-    from huaweicloudsdkeip.v2 import DeletePublicipRequest, ListPublicipsRequest
+    from huaweicloudsdkcore.exceptions.exceptions import ServiceResponseException
+    from huaweicloudsdkeip.v2 import DeletePublicipRequest, ListPublicipsRequest, ShowPublicipTagsRequest
 
     client = client or build_eip_client()
     released = 0
     for publicip in client.list_publicips(ListPublicipsRequest()).publicips or []:
         if getattr(publicip, "port_id", None):
             continue
-        # Name each one: the audit trail if the premise above stops holding.
-        address = getattr(publicip, "public_ip_address", None)
-        if dry_run:
-            print(f"would release unbound EIP {address}", flush=True)
-            released += 1
-            continue
-        client.delete_publicip(DeletePublicipRequest(publicip_id=publicip.id))
-        print(f"released unbound EIP {address}", flush=True)
+        try:
+            tags = client.show_publicip_tags(ShowPublicipTagsRequest(publicip_id=publicip.id)).tags
+            if _tag_value(tags, OWNER_TAG_KEY) != OWNER_TAG_VALUE:
+                continue
+            if not dry_run:
+                client.delete_publicip(DeletePublicipRequest(publicip_id=publicip.id))
+        except ServiceResponseException as error:
+            if error.status_code == 404:
+                continue
+            raise
+        verb = "would release" if dry_run else "released"
+        print(f"{verb} unbound EIP {publicip.public_ip_address}", flush=True)
         released += 1
     return released
-    return False
 
 
 def create_cluster(client, spec: ClusterSpec, *, now: datetime | None = None) -> str:
@@ -650,8 +648,7 @@ def cmd_reap(args: argparse.Namespace) -> int:
                 wait_deleted(client, cluster_id)
                 release_eip(eip_address)
 
-    # Then anything still unattached: no owner tag to match on, so nothing
-    # else would ever collect it.
+    # Unattached addresses outside the cluster teardown require explicit ownership.
     released = release_unbound_eips(dry_run=args.dry_run)
     verb = "would release" if args.dry_run else "released"
     print(f"reaped {reaped} cluster(s), {verb} {released} unbound EIP(s)", flush=True)
