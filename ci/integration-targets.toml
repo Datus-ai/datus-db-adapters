@@ -89,9 +89,11 @@ kind = "compose"
 package = "datus-gaussdb"
 kind = "compose"
 
+# Shared Hologres cloud tests and instance lifecycle are owned by datus-db-testkit.
 [targets.hologres]
 package = "datus-hologres"
 kind = "cloud"
+enabled = false
 
 [targets.maxcompute]
 package = "datus-maxcompute"
