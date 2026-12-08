@@ -196,7 +196,7 @@ def test_shared_impact_or_dependency_change_selects_all_integration_targets(path
     selection = select(path)
 
     assert selection.compose_targets == COMPOSE_TARGETS
-    assert selection.cloud_targets == {"bigquery", "hologres"}
+    assert selection.cloud_targets == {"bigquery"}
 
 
 @pytest.mark.parametrize(
@@ -218,7 +218,7 @@ def test_release_and_format_tooling_does_not_select_integration(path: str) -> No
 @pytest.mark.parametrize(
     ("path", "expected_targets"),
     [
-        (".github/workflows/hologres-cloud-tests.yml", {"hologres"}),
+        (".github/workflows/hologres-cloud-tests.yml", set()),
         (".github/workflows/maxcompute-cloud-tests.yml", set()),
         (".github/workflows/bigquery-cloud-tests.yml", {"bigquery"}),
     ],
@@ -230,7 +230,10 @@ def test_cloud_workflow_change_selects_only_enabled_cloud_target(path: str, expe
     assert selection.cloud_targets == expected_targets
 
 
-@pytest.mark.parametrize("package,module", [("datus-maxcompute", "datus_maxcompute"), ("datus-athena", "datus_athena")])
+@pytest.mark.parametrize(
+    "package,module",
+    [("datus-maxcompute", "datus_maxcompute"), ("datus-athena", "datus_athena"), ("datus-hologres", "datus_hologres")],
+)
 def test_disabled_cloud_target_runs_package_checks_without_live_test(package: str, module: str) -> None:
     selection = select(f"{package}/{module}/connector.py")
 
@@ -272,13 +275,11 @@ def test_integration_target_manifest_covers_runner_targets() -> None:
         "databricks",
         "snowflake",
     }
-    assert {name for name, target in targets.items() if target.enabled} == COMPOSE_TARGETS | {
-        "bigquery",
-        "hologres",
-    }
+    assert {name for name, target in targets.items() if target.enabled} == COMPOSE_TARGETS | {"bigquery"}
     assert {name for name, target in targets.items() if not target.enabled} == {
         "athena",
         "hana",
+        "hologres",
         "inceptor",
         "maxcompute",
         "dws",
@@ -300,7 +301,7 @@ def test_manual_full_selection_includes_every_target() -> None:
     selection = select_all(REPO_ROOT)
 
     assert selection.compose_targets == COMPOSE_TARGETS
-    assert selection.cloud_targets == {"bigquery", "hologres"}
+    assert selection.cloud_targets == {"bigquery"}
     assert selection.unit_packages == set(load_workspace_packages(REPO_ROOT))
 
 

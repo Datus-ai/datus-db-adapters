@@ -1,3 +1,5 @@
+# Use datus-db-testkit Weekly for the managed datus-hologres-ci instance.
+# This workflow is for manual debugging against independent external instances.
 name: Hologres Cloud Tests
 
 on:
