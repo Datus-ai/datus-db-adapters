@@ -12,6 +12,7 @@ Generate StarRocks-compatible SQL from metadata-provided object and column names
 - Address objects as `[catalog.]database.table`; use `default_catalog` for StarRocks-managed tables unless metadata selects an external catalog.
 - Use `SET CATALOG catalog` to change catalog and `USE [catalog.]database` to change database context.
 - Quote identifiers with backticks when needed. Use string literals rather than identifier quotes for values.
+- Avoid StarRocks reserved keywords in unquoted aliases. Use `COUNT(*) AS row_count` or, if the alias must be `rows`, use `` COUNT(*) AS `rows` ``.
 - Preserve external catalog context; do not silently collapse a three-part identifier into MySQL schema/table syntax.
 
 ## Queries, functions, and types
@@ -23,6 +24,7 @@ Generate StarRocks-compatible SQL from metadata-provided object and column names
 
 ## Read existing table semantics
 
+- Before first referencing a column whose table ownership is unconfirmed, check the exact table's metadata with `describe_table` or its DDL to confirm the column belongs to that table.
 - Distinguish the DDL-declared table type: Duplicate Key preserves detail rows, Primary Key upserts, Aggregate Key merges declared aggregate values, and Unique Key replaces rows by key. Interpret stored measures accordingly.
 - Duplicate Key and ORDER BY columns are sort keys, not evidence of uniqueness. Use actual DDL constraints when reasoning about keys or join cardinality.
 - Preserve declared aggregate-state types and their matching functions; a stored bitmap or HLL state is not an ordinary additive numeric value.
