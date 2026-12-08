@@ -187,7 +187,6 @@ def test_shared_smoke_infrastructure_change_selects_all_smoke_packages(path: str
     "path",
     [
         "ci/select_affected.py",
-        "ci/integration-targets.toml",
         ".github/workflows/test.yml",
         "uv.lock",
     ],
@@ -197,6 +196,80 @@ def test_shared_impact_or_dependency_change_selects_all_integration_targets(path
 
     assert selection.compose_targets == COMPOSE_TARGETS
     assert selection.cloud_targets == {"bigquery"}
+
+
+@pytest.mark.parametrize(
+    ("before_config", "after_config", "expected"),
+    [
+        pytest.param("enabled = true", "enabled = false", set(), id="disable"),
+        pytest.param("timeout = 30", "timeout = 60", {"mysql"}, id="change-property"),
+        pytest.param("enabled = false", "enabled = true", {"mysql"}, id="enable"),
+        pytest.param(None, "enabled = true", {"mysql"}, id="add"),
+        pytest.param("enabled = true", None, set(), id="remove"),
+        pytest.param("enabled = true", "\n  enabled  = true # Comment", set(), id="formatting"),
+    ],
+)
+def test_manifest_change_selects_only_affected_enabled_targets(
+    tmp_path: Path, before_config: str | None, after_config: str | None, expected: set[str]
+) -> None:
+    path = "ci/integration-targets.toml"
+    manifest = tmp_path / path
+    manifest.parent.mkdir()
+    (tmp_path / "pyproject.toml").write_text("", encoding="utf-8")
+
+    def manifest_text(config: str | None) -> str:
+        unchanged = '[targets.aurora-mysql]\npackage = "datus-mysql"\nkind = "cloud"\n'
+        if config is None:
+            return unchanged
+        return f'{unchanged}\n[targets.mysql]\npackage = "datus-mysql"\nkind = "compose"\n{config}\n'
+
+    manifest.write_text(manifest_text(after_config), encoding="utf-8")
+
+    selection = select_impacts(tmp_path, [path], before_text=lambda _: manifest_text(before_config))
+
+    assert selection.compose_targets == expected
+    assert selection.cloud_targets == set()
+    assert selection.reasons == ({"datus-mysql": {path}} if expected else {})
+
+
+def test_manifest_packages_without_live_targets_change_selects_no_integration_targets() -> None:
+    path = "ci/integration-targets.toml"
+    current = (REPO_ROOT / path).read_text(encoding="utf-8")
+    before = current.replace('    "datus-redshift",\n', "", 1)
+    assert before != current
+
+    selection = select_impacts(REPO_ROOT, [path], before_text=lambda _: before)
+
+    assert selection.compose_targets == set()
+    assert selection.cloud_targets == set()
+
+
+@pytest.mark.parametrize(
+    "previous_prefix",
+    [
+        pytest.param(None, id="missing-file"),
+        pytest.param("[targets.\n", id="invalid-toml"),
+        pytest.param(RuntimeError("git show failed"), id="read-error"),
+        pytest.param("runner_version = 1\n", id="unknown-global-field"),
+    ],
+)
+def test_manifest_diff_falls_back_to_all_enabled_targets(previous_prefix: str | Exception | None) -> None:
+    path = "ci/integration-targets.toml"
+
+    def before_text(changed_path: str) -> str | None:
+        assert changed_path == path
+        if isinstance(previous_prefix, Exception):
+            raise previous_prefix
+        if previous_prefix is None:
+            return None
+        return previous_prefix + (REPO_ROOT / path).read_text(encoding="utf-8")
+
+    selection = select_impacts(REPO_ROOT, [path], before_text=before_text)
+    full = select_all(REPO_ROOT)
+
+    assert selection.compose_targets == full.compose_targets
+    assert selection.cloud_targets == full.cloud_targets
+    assert selection.reasons == {package: {path} for package in full.reasons}
 
 
 @pytest.mark.parametrize(
