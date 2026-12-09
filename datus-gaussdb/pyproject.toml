@@ -11,6 +11,7 @@ dependencies = [
     "datus-postgresql>=0.1.13",
     "gaussdb>=1.0.4,<2",
     "pg8000==1.31.5",  # Validated with the GaussDB protocol startup shim.
+    "scramp>=1.4.5,<1.5",  # pg8000 1.31.5 calls scramp.make_channel_binding, which scramp 1.5.0 removed.
     "psycopg2-binary>=2.9.11",
     "pydantic>=2.0.0",
 ]
