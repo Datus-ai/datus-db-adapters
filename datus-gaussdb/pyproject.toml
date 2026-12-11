@@ -8,7 +8,7 @@ license = { text = "Apache-2.0" }
 dependencies = [
     "datus-db-core>=0.1.13",
     "datus-sqlalchemy>=0.1.16",
-    "datus-postgresql>=0.1.13",
+    "datus-postgresql>=0.1.14",
     "gaussdb>=1.0.4,<2",
     "pg8000==1.31.5",  # Validated with the GaussDB protocol startup shim.
     "scramp>=1.4.5,<1.5",  # pg8000 1.31.5 calls scramp.make_channel_binding, which scramp 1.5.0 removed.
