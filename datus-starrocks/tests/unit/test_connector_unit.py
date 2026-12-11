@@ -2,12 +2,13 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pandas as pd
 import pytest
+from sqlalchemy.exc import DBAPIError, OperationalError
 
-from datus_db_core import CatalogSupportMixin, MaterializedViewSupportMixin
+from datus_db_core import CatalogSupportMixin, DatusDbException, MaterializedViewSupportMixin
 from datus_starrocks import StarRocksConfig, StarRocksConnector
 
 # ==================== Initialization Tests ====================
@@ -656,13 +657,8 @@ def _connector_for_metadata(database="testdb", catalog="default_catalog"):
 
 
 @pytest.mark.acceptance
-def test_get_tables_falls_back_to_show_when_information_schema_fails():
-    """information_schema can time out server-side; SHOW still answers.
-
-    The view branch additionally enumerates SHOW MATERIALIZED VIEWS (MVs report
-    Table_type='VIEW' in SHOW FULL TABLES and must be subtracted); with no MVs
-    present the plain view comes back unchanged.
-    """
+def test_get_views_falls_back_to_show_when_information_schema_fails():
+    """A server-side metadata timeout leaves SHOW able to list plain views."""
     connector = _connector_for_metadata()
 
     def fake_execute(sql, **kwargs):
@@ -676,34 +672,115 @@ def test_get_tables_falls_back_to_show_when_information_schema_fails():
 
     connector._execute_pandas = MagicMock(side_effect=fake_execute)
 
-    assert connector.get_tables(database_name="testdb") == ["orders"]
     assert connector.get_views(database_name="testdb") == ["v_orders"]
+    sql = [entry.args[0] for entry in connector._execute_pandas.call_args_list]
+    assert "information_schema.VIEWS" in sql[0]
+    assert sql[1:] == [
+        "SHOW FULL TABLES FROM `default_catalog`.`testdb`",
+        "SHOW MATERIALIZED VIEWS FROM `default_catalog`.`testdb`",
+    ]
 
 
 @pytest.mark.acceptance
-def test_get_tables_reraises_when_show_full_tables_is_rejected():
-    """Plain SHOW TABLES cannot tell a view from a table, so it is not an answer."""
+@pytest.mark.parametrize("show_failure", ["unsupported syntax", "unknown database", "missing type column"])
+def test_get_tables_falls_back_to_information_schema(show_failure):
+    """Only a typed SHOW listing can satisfy a table request."""
+    connector = _connector_for_metadata(catalog="external")
+    qualified_show = "SHOW FULL TABLES FROM `external`.`testdb`"
+    bare_show = "SHOW FULL TABLES FROM `testdb`"
+
+    def execute(sql, **kwargs):
+        if sql in (qualified_show, bare_show):
+            if show_failure == "missing type column":
+                return pd.DataFrame({"Tables_in_testdb": ["wrong_table", "v_orders"]})
+            raise RuntimeError(show_failure)
+        assert "FROM `external`.information_schema.TABLES" in sql
+        assert "TABLE_SCHEMA = 'testdb'" in sql
+        return pd.DataFrame({"TABLE_SCHEMA": ["testdb"], "TABLE_NAME": ["orders"]})
+
+    connector._execute_pandas = MagicMock(side_effect=execute)
+
+    assert connector.get_tables(database_name="testdb") == ["orders"]
+    queries = [entry.args[0] for entry in connector._execute_pandas.call_args_list]
+    assert queries[:-1] == ([qualified_show] if show_failure == "missing type column" else [qualified_show, bare_show])
+    assert "information_schema.TABLES" in queries[-1]
+
+
+@pytest.mark.acceptance
+def test_get_tables_raises_information_schema_error_after_show_fails():
+    """Report the final metadata error after exhausting the two FULL TABLES spellings."""
     connector = _connector_for_metadata()
+    metadata_error = RuntimeError("thrift timeout")
 
     def fake_execute(sql, **kwargs):
         if sql.startswith("SHOW TABLES"):
             return pd.DataFrame({"Tables_in_testdb": ["orders", "v_orders"]})
-        raise RuntimeError("thrift timeout")
+        if sql.startswith("SHOW FULL TABLES"):
+            raise RuntimeError("SHOW FULL TABLES unsupported")
+        assert "information_schema.TABLES" in sql
+        raise metadata_error
 
     connector._execute_pandas = MagicMock(side_effect=fake_execute)
 
-    with pytest.raises(RuntimeError, match="thrift timeout"):
+    with pytest.raises(RuntimeError, match="thrift timeout") as exc:
         connector.get_tables(database_name="testdb")
+    assert exc.value is metadata_error
+    qualified_show, bare_show, info_query = [entry.args[0] for entry in connector._execute_pandas.call_args_list]
+    assert qualified_show == "SHOW FULL TABLES FROM `default_catalog`.`testdb`"
+    assert bare_show == "SHOW FULL TABLES FROM `testdb`"
+    assert "information_schema.TABLES" in info_query
 
 
 @pytest.mark.acceptance
-def test_get_tables_reraises_when_show_also_fails():
-    """A blanket failure must surface, not masquerade as an empty database."""
-    connector = _connector_for_metadata()
-    connector._execute_pandas = MagicMock(side_effect=RuntimeError("connection reset"))
+@pytest.mark.parametrize("error_type", [DBAPIError, OperationalError])
+def test_get_tables_propagates_invalidated_show_connection(error_type):
+    """A lost socket must stop SHOW before either a retry or an information_schema query."""
+    connector = StarRocksConnector({"username": "u", "database": "testdb"})
+    sql = "SHOW FULL TABLES FROM `default_catalog`.`testdb`"
+    error = error_type(sql, None, OSError("lost connection"), connection_invalidated=True)
+    engine = MagicMock()
+    driver_conn = engine.connect.return_value
+    driver_conn.exec_driver_sql.side_effect = error
+    connector.engine = engine
 
-    with pytest.raises(RuntimeError, match="connection reset"):
+    try:
+        with patch.object(connector, "_ensure_engine", return_value=engine):
+            with pytest.raises(DatusDbException, match="lost connection") as exc:
+                connector.get_tables(database_name="testdb")
+
+        assert exc.value.__cause__ is error
+        driver_conn.exec_driver_sql.assert_called_once_with(sql, execution_options={"no_parameters": True})
+    finally:
+        connector.close()
+
+    assert connector.engine is None
+    engine.dispose.assert_called_once_with()
+
+
+def test_get_tables_propagates_direct_invalidated_show_error():
+    connector = _connector_for_metadata()
+    sql = "SHOW FULL TABLES FROM `default_catalog`.`testdb`"
+    error = DBAPIError(sql, None, OSError("lost connection"), connection_invalidated=True)
+    connector._execute_pandas = MagicMock(side_effect=error)
+
+    with pytest.raises(DBAPIError, match="lost connection") as exc:
         connector.get_tables(database_name="testdb")
+
+    assert exc.value is error
+    connector._execute_pandas.assert_called_once_with(sql, catalog_name="default_catalog")
+
+
+def test_get_tables_across_databases_uses_information_schema():
+    connector = _connector_for_metadata(database="")
+    connector._execute_pandas = MagicMock(
+        return_value=pd.DataFrame({"TABLE_SCHEMA": ["sales", "staging"], "TABLE_NAME": ["orders", "orders"]})
+    )
+
+    assert connector.get_tables() == ["sales.orders", "staging.orders"]
+    connector._execute_pandas.assert_called_once()
+    sql = connector._execute_pandas.call_args.args[0]
+    assert "FROM `default_catalog`.information_schema.TABLES" in sql
+    assert "TABLE_SCHEMA NOT IN" in sql
 
 
 @pytest.mark.acceptance
@@ -714,26 +791,26 @@ def test_get_tables_reraises_without_database_to_show():
 
     with pytest.raises(RuntimeError, match="thrift timeout"):
         connector.get_tables()
+    connector._execute_pandas.assert_called_once()
+    assert "information_schema.TABLES" in connector._execute_pandas.call_args.args[0]
 
 
 @pytest.mark.acceptance
-def test_show_fallback_retries_without_catalog_qualifier():
+def test_show_tables_retries_without_catalog_qualifier():
     """Catalog-qualified SHOW is version-dependent; the bare form is retried."""
     connector = _connector_for_metadata()
-    seen = []
-
-    def fake_execute(sql, **kwargs):
-        seen.append(sql)
-        if "information_schema" in sql or "`default_catalog`." in sql:
-            raise RuntimeError("rejected")
-        if sql == "SHOW FULL TABLES FROM `testdb`":
-            return pd.DataFrame({"Tables_in_testdb": ["orders"], "Table_type": ["BASE TABLE"]})
-        raise AssertionError(f"unexpected query: {sql}")
-
-    connector._execute_pandas = MagicMock(side_effect=fake_execute)
+    connector._execute_pandas = MagicMock(
+        side_effect=[
+            RuntimeError("catalog qualification rejected"),
+            pd.DataFrame({"Tables_in_testdb": ["orders"], "Table_type": ["BASE TABLE"]}),
+        ]
+    )
 
     assert connector.get_tables(database_name="testdb") == ["orders"]
-    assert "SHOW FULL TABLES FROM `default_catalog`.`testdb`" in seen
+    assert connector._execute_pandas.call_args_list == [
+        call("SHOW FULL TABLES FROM `default_catalog`.`testdb`", catalog_name="default_catalog"),
+        call("SHOW FULL TABLES FROM `testdb`", catalog_name="default_catalog"),
+    ]
 
 
 # ==================== Connection Reuse Tests ====================
@@ -811,8 +888,8 @@ def test_get_schema_reraises_when_show_also_fails():
 
 
 @pytest.mark.acceptance
-def test_show_fallback_stays_inside_the_requested_catalog():
-    """Two catalogs can hold a same-named database; the fallback must not cross over."""
+def test_show_tables_stays_inside_the_requested_catalog():
+    """Two catalogs can hold a same-named database; SHOW must use the requested catalog."""
     connector = _connector_for_metadata(database="dbx", catalog="catalog_a")
     tables_by_catalog = {
         "catalog_a": ["orders_a"],
@@ -820,8 +897,6 @@ def test_show_fallback_stays_inside_the_requested_catalog():
     }
 
     def fake_execute(sql, catalog_name="", **kwargs):
-        if "information_schema" in sql:
-            raise RuntimeError("thrift timeout")
         if not sql.startswith("SHOW FULL TABLES"):
             raise AssertionError(f"unexpected query: {sql}")
         # A qualified name wins; otherwise the session catalog decides, and that is
@@ -841,8 +916,10 @@ def test_show_fallback_stays_inside_the_requested_catalog():
 
     assert connector.get_tables(catalog_name="catalog_b", database_name="dbx") == ["orders_b"]
     assert connector.get_tables(catalog_name="catalog_a", database_name="dbx") == ["orders_a"]
-    show_calls = [c for c in connector._execute_pandas.call_args_list if c.args[0].startswith("SHOW")]
-    assert show_calls and all(c.kwargs.get("catalog_name") for c in show_calls)
+    assert connector._execute_pandas.call_args_list == [
+        call("SHOW FULL TABLES FROM `catalog_b`.`dbx`", catalog_name="catalog_b"),
+        call("SHOW FULL TABLES FROM `catalog_a`.`dbx`", catalog_name="catalog_a"),
+    ]
 
 
 @pytest.mark.acceptance
@@ -911,18 +988,40 @@ def test_show_fallback_excludes_materialized_views_from_views():
     assert connector.get_views(database_name="test", strict=True) == ["plain_view"]
 
 
-def test_show_fallback_keeps_tables_clean_without_mv_enumeration():
-    """The BASE TABLE filter already excludes MVs; tables must not need SHOW MVs."""
+@pytest.mark.acceptance
+@pytest.mark.parametrize(
+    ("database_name", "expected"),
+    [("testdb", ["base_table", "external_table"]), ("", ["testdb.base_table", "testdb.external_table"])],
+    ids=["explicit-database", "configured-database"],
+)
+def test_get_tables_uses_typed_show_listing(database_name, expected):
+    """SHOW returns both table type spellings and excludes views, including MVs."""
+    connector = _connector_for_metadata()
+    engine_calls = MagicMock()
+    engine_calls.attach_mock(connector.connect, "connect")
+    connector._execute_pandas = engine_calls.execute_pandas
+    connector._execute_pandas.return_value = pd.DataFrame(
+        {
+            "Tables_in_testdb": ["external_table", "plain_view", "async_mv", "base_table"],
+            "Table_type": ["TABLE", "VIEW", "VIEW", "BASE TABLE"],
+        }
+    )
 
-    def fake(sql, **kwargs):
-        if "information_schema" in sql:
-            raise RuntimeError("THRIFT_EAGAIN")
-        if sql.startswith("SHOW FULL TABLES FROM"):
-            return _show_full_tables_frame()
-        raise AssertionError(f"unexpected SQL: {sql}")
+    assert connector.get_tables(database_name=database_name) == expected
+    assert engine_calls.mock_calls == [
+        call.connect(),
+        call.execute_pandas("SHOW FULL TABLES FROM `default_catalog`.`testdb`", catalog_name="default_catalog"),
+    ]
 
-    connector = _fallback_connector(fake)
-    assert connector.get_tables(database_name="test") == ["base_table"]
+
+def test_get_tables_accepts_empty_typed_show_listing():
+    connector = _connector_for_metadata()
+    connector._execute_pandas = MagicMock(return_value=pd.DataFrame(columns=["Tables_in_testdb", "Table_type"]))
+
+    assert connector.get_tables() == []
+    connector._execute_pandas.assert_called_once_with(
+        "SHOW FULL TABLES FROM `default_catalog`.`testdb`", catalog_name="default_catalog"
+    )
 
 
 def test_show_fallback_view_listing_gives_up_when_mvs_cannot_be_enumerated():
@@ -984,21 +1083,28 @@ def test_strict_view_listing_accepts_an_empty_result(method, metadata_table):
 
 
 def test_full_sampling_keeps_table_rows_when_view_listing_fails():
-    def read_metadata(sql, **kwargs):
-        if "information_schema.tables" in sql.lower():
-            return pd.DataFrame({"TABLE_SCHEMA": ["test"], "TABLE_NAME": ["orders"]})
-        if "information_schema.materialized_views" in sql.lower():
-            return pd.DataFrame({"TABLE_SCHEMA": [], "TABLE_NAME": []})
-        if "information_schema.views" in sql.lower() or sql.startswith("SHOW FULL TABLES FROM"):
-            raise RuntimeError("view metadata unavailable")
-        assert sql.startswith("SELECT * FROM") and sql.endswith("`orders` LIMIT 5")
-        return pd.DataFrame({"id": [701]})
-
-    connector = _fallback_connector(read_metadata)
+    connector = _fallback_connector(
+        [
+            pd.DataFrame({"Tables_in_test": ["orders"], "Table_type": ["BASE TABLE"]}),
+            RuntimeError("view metadata unavailable"),
+            RuntimeError("qualified view fallback failed"),
+            RuntimeError("bare view fallback failed"),
+            pd.DataFrame({"TABLE_SCHEMA": [], "TABLE_NAME": []}),
+            pd.DataFrame({"id": [701]}),
+        ]
+    )
     with patch.object(connector, "_inspector"):
         samples = connector.get_sample_rows(database_name="test", table_type="full")
 
     assert [(sample["table_name"], sample["sample_rows"]) for sample in samples] == [("orders", "id\n701\n")]
+    tables, views, qualified_show, bare_show, materialized_views, sample = [
+        entry.args[0] for entry in connector._execute_pandas.call_args_list
+    ]
+    assert tables == qualified_show == "SHOW FULL TABLES FROM `default_catalog`.`test`"
+    assert "information_schema.VIEWS" in views
+    assert bare_show == "SHOW FULL TABLES FROM `test`"
+    assert "information_schema.MATERIALIZED_VIEWS" in materialized_views
+    assert sample == "SELECT * FROM `default_catalog`.`test`.`orders` LIMIT 5"
 
 
 def test_get_schema_queries_catalog_qualified_information_schema():
@@ -1052,6 +1158,7 @@ def test_targeted_ddl_keeps_names_and_catalog_scoped_in_primary_and_fallback(fal
         }
     ]
     assert len(queries) == (3 if fallback else 2)
+    assert "information_schema.TABLES" in queries[0]
 
 
 @pytest.mark.acceptance

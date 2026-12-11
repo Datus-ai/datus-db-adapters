@@ -32,9 +32,8 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
     StarRocks database connector.
 
     StarRocks uses MySQL protocol but adds multi-catalog support and materialized views.
-    Metadata queries use catalog-qualified information_schema (e.g.
-    `catalog.information_schema.TABLES`) so they are stateless and thread-safe,
-    without requiring SET CATALOG context switching.
+    Database-scoped table listings prefer SHOW FULL TABLES. Other metadata listings
+    start with catalog-qualified information_schema (e.g. `catalog.information_schema.TABLES`).
     """
 
     supports_strict_view_listing = True
@@ -229,6 +228,8 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
         catalog_name: str = "",
         database_name: str = "",
         tables: Optional[List[str]] = None,
+        *,
+        allow_show_fallback: bool = True,
     ) -> List[Dict[str, str]]:
         """
         Get metadata for tables/views using catalog-qualified information_schema.
@@ -264,6 +265,8 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
         try:
             query_result = self._execute_pandas(query)
         except Exception as e:
+            if not allow_show_fallback:
+                raise
             # A lost socket is not an information_schema compatibility error.
             # Preserve the timeout and avoid another request on a fresh connection.
             cause = e.__cause__
@@ -301,11 +304,10 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
     def _show_metadata(
         self, table_type: str, catalog_name: str, database_name: str, tables: Optional[List[str]] = None
     ) -> Optional[List[Dict[str, str]]]:
-        """Enumerate objects with SHOW as a fallback for a failing information_schema query.
+        """Enumerate objects with SHOW.
 
         Returns None when SHOW cannot answer the request — a database-less listing, an
-        unsupported object type, or a cluster that rejects every SHOW variant — so the
-        caller re-raises the original error instead of reporting an empty database.
+        unsupported object type, or a cluster that rejects every SHOW variant.
         """
         if not database_name:
             return None
@@ -340,7 +342,7 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
             for name in dict.fromkeys(tables):
                 pattern = name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 suffixes.append("LIKE " + to_sql_literal(pattern.replace("\\", "\\\\"), True))
-        wanted = "VIEW" if table_type == "view" else "BASE TABLE"
+        wanted = {"VIEW"} if table_type == "view" else {"BASE TABLE", "TABLE"}
         names = set()
         for suffix in suffixes:
             rows = self._try_show(targets, "SHOW FULL TABLES FROM", catalog_name, suffix=suffix)
@@ -354,7 +356,7 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
             names.update(
                 str(rows[name_col][i])
                 for i in range(len(rows))
-                if str(rows[type_col][i]).upper() == wanted and (not tables or str(rows[name_col][i]) in tables)
+                if str(rows[type_col][i]).upper() in wanted and (not tables or str(rows[name_col][i]) in tables)
             )
 
         if table_type == "view":
@@ -382,6 +384,8 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
                 sql = f"{statement} {target}" + (f" {suffix}" if suffix else "")
                 return self._execute_pandas(sql, catalog_name=catalog_name)
             except Exception as e:
+                if any(isinstance(error, DBAPIError) and error.connection_invalidated for error in (e, e.__cause__)):
+                    raise
                 logger.debug(f"'{statement} {target}' failed: {e}")
         return None
 
@@ -507,10 +511,18 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
         parts.append(meta["table_name"])
         return ".".join(parts)
 
+    @override
     def get_tables(self, catalog_name: str = "", database_name: str = "", schema_name: str = "") -> List[str]:
-        """Get list of table names."""
-        result = self._get_metadata(table_type="table", catalog_name=catalog_name, database_name=database_name)
-        return [self._qualify_name(table, database_name, schema_name) for table in result]
+        """List tables, preferring SHOW FULL TABLES when a database is known."""
+        current_catalog = self._resolve_catalog(catalog_name)
+        effective_db = database_name or self.database_name
+        rows = None
+        if effective_db:
+            self.connect()
+            rows = self._show_metadata("table", current_catalog, effective_db)
+        if rows is None:
+            rows = self._get_metadata("table", current_catalog, effective_db, allow_show_fallback=not effective_db)
+        return [self._qualify_name(table, database_name, schema_name) for table in rows]
 
     @override
     def get_views(
