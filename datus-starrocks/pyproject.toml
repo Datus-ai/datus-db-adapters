@@ -1,6 +1,6 @@
 [project]
 name = "datus-starrocks"
-version = "0.1.15"
+version = "0.1.16"
 description = "StarRocks database adapter for Datus"
 readme = "README.md"
 requires-python = ">=3.12"
