@@ -741,13 +741,20 @@ def test_get_tables_propagates_invalidated_show_connection(error_type):
     engine = MagicMock()
     driver_conn = engine.connect.return_value
     driver_conn.exec_driver_sql.side_effect = error
+    connector.engine = engine
 
-    with patch.object(connector, "_ensure_engine", return_value=engine):
-        with pytest.raises(DatusDbException, match="lost connection") as exc:
-            connector.get_tables(database_name="testdb")
+    try:
+        with patch.object(connector, "_ensure_engine", return_value=engine):
+            with pytest.raises(DatusDbException, match="lost connection") as exc:
+                connector.get_tables(database_name="testdb")
 
-    assert exc.value.__cause__ is error
-    driver_conn.exec_driver_sql.assert_called_once_with(sql, execution_options={"no_parameters": True})
+        assert exc.value.__cause__ is error
+        driver_conn.exec_driver_sql.assert_called_once_with(sql, execution_options={"no_parameters": True})
+    finally:
+        connector.close()
+
+    assert connector.engine is None
+    engine.dispose.assert_called_once_with()
 
 
 def test_get_tables_propagates_direct_invalidated_show_error():
