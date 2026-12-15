@@ -1,4 +1,4 @@
-"""Translate read-only SQL and normalize scalar BSON query results."""
+"""Translate read-only SQL and normalize BSON query results."""
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -145,10 +145,13 @@ def _bson_types(schema: dict[str, Any]) -> set[str]:
 class ResultColumn:
     name: str
     kind: ColumnKind
+    extended_json: bool = False
 
     @classmethod
     def from_schema(cls, name: str, schema: dict[str, Any]) -> "ResultColumn":
         types = _bson_types(schema)
+        if types & {"object", "array"}:
+            return cls(name, "string", extended_json=True)
         numeric = {"int", "long", "double"}
         if types <= {"string", "objectId", "date", "decimal"} or (
             "decimal" in types and types <= numeric | {"decimal"}
@@ -166,6 +169,14 @@ class ResultColumn:
         value = document.get(self.name)
         if value is None:
             return None
+        if self.extended_json:
+            return json_util.dumps(
+                value,
+                json_options=json_util.RELAXED_JSON_OPTIONS,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
         if self.kind == "int64" and isinstance(value, int) and not isinstance(value, bool):
             return value
         if self.kind == "bool" and isinstance(value, bool):
