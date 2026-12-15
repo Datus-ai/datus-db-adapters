@@ -128,7 +128,7 @@ def test_sql_container_projection_and_export_types(sql_connector):
         "double": 1.5,
         "bin": Binary(b"abc", 128),
         "special": [float("nan"), float("inf"), -float("inf"), None],
-        "city": "上海",
+        "city": "Zürich",
     }
     rows = [
         {"order_no": 1, "details": details, "items": [{"label": 'a,"b"'}], "mixed": "x"},
@@ -160,10 +160,10 @@ def test_sql_container_projection_and_export_types(sql_connector):
                 {"$numberDouble": "-Infinity"},
                 None,
             ],
-            "city": "上海",
+            "city": "Zürich",
         }
         assert first["details"] == json.dumps(expected_details, ensure_ascii=False, separators=(",", ":"))
-        assert "上海" in first["details"]
+        assert "Zürich" in first["details"]
         assert first["items"] == r'[{"label":"a,\"b\""}]'
         assert first["mixed"] == '"x"'
         assert second == {"order_no": 2, "details": None, "items": "[]", "mixed": '{"n":null}'}
@@ -185,11 +185,11 @@ def test_sql_container_projection_cumulative_utf8_budget(sql_connector, monkeypa
         "details": {
             "id": ObjectId("650000000000000000000000"),
             "date": datetime(2026, 12, 10, tzinfo=timezone.utc),
-            "city": "上海",
+            "city": "Zürich",
         }
     }
     rows = [document, document]
-    expected_json = '{"id":{"$oid":"650000000000000000000000"},"date":{"$date":"2026-12-10T00:00:00Z"},"city":"上海"}'
+    expected_json = '{"id":{"$oid":"650000000000000000000000"},"date":{"$date":"2026-12-10T00:00:00Z"},"city":"Zürich"}'
     row_json_bytes = len(expected_json.encode("utf-8"))
     total_json_bytes = len(rows) * row_json_bytes
     overflow_limit = total_json_bytes - 1
