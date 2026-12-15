@@ -110,6 +110,7 @@ def test_sql_query_formats_and_empty_schema(order_database, tmp_path):
                             "status": {"bsonType": "string"},
                             "ratio": {"bsonType": "double"},
                             "amount": {"bsonType": ["decimal", "null"]},
+                            "customer": {"bsonType": "object", "properties": {"city": {"bsonType": "string"}}},
                         },
                         "required": ["order_no", "status"],
                     }
@@ -123,8 +124,8 @@ def test_sql_query_formats_and_empty_schema(order_database, tmp_path):
         result = connector.execute({"sql_query": sql}, result_format="list")
         assert result.success, result.error
         assert result.sql_return == [{"order_no": 2, "amount": "20.20"}, {"order_no": 3, "amount": None}]
-        csv = connector.execute_csv(sql)
-        assert csv.success and csv.sql_return == "order_no,amount\n2,20.20\n3,\n"
+        csv_result = connector.execute_csv(sql)
+        assert csv_result.success and csv_result.sql_return == "order_no,amount\n2,20.20\n3,\n"
         pandas = connector.execute_pandas(sql)
         assert pandas.success, pandas.error
         assert pandas.sql_return["order_no"].tolist() == [2, 3]
@@ -146,6 +147,32 @@ def test_sql_query_formats_and_empty_schema(order_database, tmp_path):
         )
         assert distinct.success, distinct.error
         assert distinct.sql_return.to_pylist() == [{"amount": None}, {"amount": "10.10"}, {"amount": "20.20"}]
+
+        nested_sql = "SELECT order_no, customer FROM orders WHERE order_no IN (2, 4) ORDER BY order_no"
+        expected_rows = [
+            {"order_no": 2, "customer": '{"city":"上海"}'},
+            {"order_no": 4, "customer": '{"city":"北京"}'},
+        ]
+        nested = connector.execute_query(nested_sql, result_format="list")
+        assert nested.success, nested.error
+        assert nested.sql_return == expected_rows
+
+        arrow = connector.execute_arrow(nested_sql)
+        assert arrow.success, arrow.error
+        assert str(arrow.sql_return.schema.field("customer").type) == "string"
+        assert arrow.sql_return.to_pylist() == expected_rows
+
+        nested_csv = connector.execute_csv(nested_sql)
+        assert nested_csv.success, nested_csv.error
+        assert list(csv.DictReader(io.StringIO(nested_csv.sql_return))) == [
+            {"order_no": "2", "customer": '{"city":"上海"}'},
+            {"order_no": "4", "customer": '{"city":"北京"}'},
+        ]
+
+        empty_nested = connector.execute_arrow("SELECT order_no, customer FROM orders WHERE order_no = 999")
+        assert empty_nested.success, empty_nested.error
+        assert empty_nested.row_count == 0
+        assert str(empty_nested.sql_return.schema.field("customer").type) == "string"
 
         predicates_and_orders = [
             ("amount = 10.10 AND ratio = 10.10", [1]),

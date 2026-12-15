@@ -13,7 +13,7 @@ from typing import Any, Literal, Self
 
 import pymongo
 from bson import json_util
-from bson.codec_options import CodecOptions
+from bson.codec_options import CodecOptions, DatetimeConversion
 from bson.raw_bson import RawBSONDocument
 from pydantic import ConfigDict, Field, SecretStr, field_validator
 from pymongo.errors import ConfigurationError, OperationFailure, PyMongoError
@@ -341,17 +341,30 @@ class MongoDBConnector(BaseSqlConnector):
                 mongo_sql = sql
             pipeline, columns = self._mongo_sql().translate(mongo_sql, query, tables[0])
             database = self._database.with_options(
-                codec_options=CodecOptions(document_class=RawBSONDocument, tz_aware=True)
+                codec_options=CodecOptions(
+                    document_class=RawBSONDocument, tz_aware=True, datetime_conversion=DatetimeConversion.DATETIME_AUTO
+                )
             )
             rows = []
             result_bytes = 0
+            json_bytes = 0
             with self._operation("SQL query"):
                 with database[tables[0].name].aggregate(pipeline, allowDiskUse=False) as cursor:
                     for row in cursor:
                         result_bytes += len(row.raw)
                         if len(rows) == _MAX_RESULT_ROWS or result_bytes > _MAX_SQL_RESULT_BYTES:
                             raise ValueError("MongoDB result limit exceeded; use a query limit or narrower filters")
-                        rows.append([column.read(row) for column in columns])
+                        values = [column.read(row) for column in columns]
+                        json_bytes += sum(
+                            len(value.encode("utf-8"))
+                            for column, value in zip(columns, values, strict=True)
+                            if column.extended_json and isinstance(value, str)
+                        )
+                        if json_bytes > _MAX_SQL_RESULT_BYTES:
+                            raise ValueError(
+                                "MongoDB JSON result limit exceeded; use a query limit or narrower filters"
+                            )
+                        rows.append(values)
             if not rows and empty_row is not None:
                 rows.append(empty_row)
             names = [column.name for column in columns]
