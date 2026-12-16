@@ -30,6 +30,11 @@ class OracleConfig(BaseModel):
     service_name: Optional[str] = Field(default=None, description="Oracle service name (PDB), recommended")
     sid: Optional[str] = Field(default=None, description="Oracle SID (legacy environments)")
     dsn: Optional[str] = Field(default=None, description="TNS alias or full connect descriptor")
+    database: Optional[str] = Field(
+        default=None,
+        exclude=True,
+        description="Compatibility alias for service_name; ignored when service_name is set",
+    )
     schema_name: Optional[str] = Field(
         default=None,
         alias="schema",
@@ -43,11 +48,11 @@ class OracleConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _accept_database_alias(cls, data):
-        if isinstance(data, dict) and data.get("database"):
-            data = dict(data)
-            database = data.pop("database")
-            if not data.get("service_name"):
-                data["service_name"] = database
+        # ``database`` is a declared field so that the exported JSON Schema
+        # (``additionalProperties: false``) accepts the alias too; its value
+        # only ever selects the service.
+        if isinstance(data, dict) and data.get("database") and not data.get("service_name"):
+            data = {**data, "service_name": data["database"]}
         return data
 
     @model_validator(mode="after")
