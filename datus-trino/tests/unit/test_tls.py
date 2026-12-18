@@ -155,7 +155,7 @@ def impersonation_https(impersonation_certificates):
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(impersonation_certificates / "server.crt", impersonation_certificates / "server.key")
-    settings = {"mode": "success", "barrier": None, "observe": None}
+    settings = {"mode": "success", "barrier": None, "observe": None, "stalled_socket_closed": threading.Event()}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -190,6 +190,14 @@ def impersonation_https(impersonation_certificates):
                     self.respond(content={**stat, "data": [[user]]})
             elif mode in (401, 403):
                 self.respond(mode)
+            elif mode == "stall":
+                # Bound the peer independently even if the client read timeout is lost.
+                self.connection.settimeout(0.75)
+                try:
+                    if self.rfile.read(1) == b"":
+                        settings["stalled_socket_closed"].set()
+                except TimeoutError:
+                    pass
             elif mode == "spooled":
                 self.respond(content={**stat, "data": {"segments": [{"uri": untrusted.origin + "/spool"}]}})
             elif mode == "redirect":
@@ -330,6 +338,26 @@ def test_impersonation_trino_concurrent_queries_and_metadata(impersonation_https
         connector.close()
 
 
+def test_impersonated_sample_rows_use_scoped_connection(impersonation_https):
+    from datus_db_core import DbImpersonation
+
+    trusted, _, _, config = impersonation_https
+    connector = TrinoConnector(config)
+    try:
+        with (
+            patch.object(connector, "_inspector", side_effect=AssertionError("shared inspector")),
+            patch.object(connector, "_ensure_engine", side_effect=AssertionError("shared engine")),
+            connector.impersonation_scope(DbImpersonation("user", "alice")),
+        ):
+            samples = connector.get_sample_rows(["lake.analytics.events"], 2, "lake", schema_name="analytics")
+        assert [sample["sample_rows"] for sample in samples] == ["value\nalice\n"]
+        assert [(method, sql, headers["X-Trino-User"]) for method, _, sql, headers in trusted.requests] == [
+            ("POST", 'SELECT * FROM "lake"."analytics"."events" LIMIT 2', "alice")
+        ]
+    finally:
+        connector.close()
+
+
 @pytest.mark.parametrize("mode", [401, 403, "redirect", "nextUri", "pagination", "wrong-ca", "spooled"])
 def test_impersonation_trino_fails_closed(impersonation_https, impersonation_certificates, mode):
     from datus_db_core import DbImpersonation
@@ -378,5 +406,56 @@ def test_impersonation_trino_per_query_timeout_uses_request_header(impersonation
             ("POST", "SELECT 42", "query_max_run_time=4s"),
             ("POST", "SELECT 42", "query_max_run_time=13s"),
         ]
+    finally:
+        connector.close()
+
+
+def test_impersonated_trino_read_timeout_closes_connection_and_allows_explicit_recovery(impersonation_https):
+    import time
+
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.pool import NullPool
+
+    from datus_db_core import DbImpersonation
+
+    trusted, untrusted, settings, config = impersonation_https
+    connector = TrinoConnector(config)
+    # The config accepts whole seconds. Use the driver's fractional timeout for this test.
+    connector._connect_args["request_timeout"] = 0.1
+    settings["mode"] = "stall"
+    engines, closed, disposed = [], [], []
+
+    def track_engine(*args, **kwargs):
+        engine = create_engine(*args, **kwargs)
+        assert isinstance(engine.pool, NullPool)
+        engines.append(engine)
+        event.listen(engine, "close", lambda *_: closed.append(engine))
+        event.listen(engine, "engine_disposed", disposed.append)
+        return engine
+
+    try:
+        with patch("datus_trino.connector.create_engine", side_effect=track_engine):
+            started = time.monotonic()
+            result = connector.execute_query("SELECT 42", impersonation=DbImpersonation("user", "alice"))
+            assert time.monotonic() - started < 0.75
+            assert not result.success
+            assert "read timed out" in result.error.lower()
+            assert settings["stalled_socket_closed"].wait(0.75)
+            assert len(engines) == 1
+            assert closed == disposed == engines
+            assert [(method, sql) for method, _, sql, _ in trusted.requests] == [("POST", "SELECT 42")]
+
+            settings["mode"] = "success"
+            recovery = connector.execute_query("SELECT 1", "list", impersonation=DbImpersonation("user", "bob"))
+            assert recovery.success, recovery.error
+            assert recovery.sql_return == [{"value": "bob"}]
+            assert len(engines) == 2
+            assert closed == disposed == engines
+        assert [(method, sql, headers["X-Trino-User"]) for method, _, sql, headers in trusted.requests] == [
+            ("POST", "SELECT 42", "alice"),
+            ("POST", "SELECT 1", "bob"),
+        ]
+        assert untrusted.requests == []
+        assert connector.engine is None
     finally:
         connector.close()

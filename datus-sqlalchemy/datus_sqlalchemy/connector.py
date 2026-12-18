@@ -4,7 +4,7 @@
 
 import threading
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, override
 
 from pandas import DataFrame
@@ -1028,7 +1028,8 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         table_type: TABLE_TYPE = "table",
     ) -> List[Dict[str, str]]:
         """Get sample data from tables."""
-        self._inspector()
+        if get_active_impersonation() is None:
+            self._inspector()
         try:
             samples = []
             if not tables:
@@ -1110,19 +1111,18 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
                 result = conn.exec_driver_sql(
                     sql, execution_options={"no_parameters": True, "stream_results": True, "max_row_buffer": max_rows}
                 )
-                if result.returns_rows:
-                    if with_header:
-                        yield result.keys()
-                    while True:
-                        batch_rows = result.fetchmany(max_rows)
-                        if not batch_rows:
-                            break
-                        for row in batch_rows:
-                            yield row
-                else:
-                    if with_header:
-                        yield ()
-                    yield from []
+                try:
+                    with closing(result):
+                        if result.returns_rows:
+                            if with_header:
+                                yield result.keys()
+                            while batch_rows := result.fetchmany(max_rows):
+                                yield from batch_rows
+                        elif with_header:
+                            yield ()
+                except GeneratorExit:
+                    # The result is closed. Release the checkout normally on an early stop.
+                    return
         except Exception as e:
             raise self._handle_exception(e, sql, "streaming query") from e
 

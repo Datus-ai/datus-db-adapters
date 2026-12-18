@@ -6,9 +6,10 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import event
 
-from datus_db_core import DatusDbException, ErrorCode
+from datus_db_core import DatusDbException, DbImpersonation, ErrorCode
 from datus_mysql.testing import StallingMySQLServer
 from datus_starrocks import StarRocksConfig, StarRocksConnector
+from datus_starrocks.impersonation import ImpersonatedConnection
 
 
 @pytest.mark.parametrize(
@@ -33,6 +34,43 @@ def test_timeout_arguments_reach_real_driver(config, expected):
         assert tuple(args.get(key) for key in ("connect_timeout", "read_timeout", "write_timeout")) == expected
     finally:
         connector.close()
+
+
+@pytest.mark.parametrize(
+    "config, expected",
+    [
+        ({}, (30, 30, 30)),
+        ({"timeout_seconds": 7}, (7, 7, 7)),
+        (
+            {"timeout_seconds": 7, "connect_timeout_seconds": 2, "read_timeout_seconds": 3, "write_timeout_seconds": 4},
+            (2, 3, 4),
+        ),
+    ],
+)
+def test_impersonated_socket_timeouts(config, expected):
+    with StallingMySQLServer(lambda _: False) as server:
+        connector = StarRocksConnector(
+            {"username": "service", "port": server.port, "query_timeout_seconds": 5, **config}
+        )
+        try:
+            with patch("datus_starrocks.connector.ImpersonatedConnection", wraps=ImpersonatedConnection) as connect:
+                result = connector.execute_query("SELECT 1", impersonation=DbImpersonation("user", "alice"))
+            assert result.success, result.error
+            connect.assert_called_once()
+            args = connect.call_args.kwargs
+            assert tuple(args[key] for key in ("connect_timeout", "read_timeout", "write_timeout")) == expected
+            assert server.socket_closed[0].wait(1)
+            assert server.socket_statements == [
+                [
+                    "EXECUTE AS 'alice'@'%' WITH NO REVERT",
+                    "SET NAMES utf8mb4",
+                    "SET query_timeout = 5",
+                    "SET CATALOG `default_catalog`",
+                    "SELECT 1",
+                ]
+            ]
+        finally:
+            connector.close()
 
 
 @pytest.mark.parametrize(
@@ -168,8 +206,6 @@ def test_impersonation_socket_order_and_cleanup(failure):
 
     from pymysql.constants import CLIENT
 
-    from datus_db_core import DbImpersonation
-
     assume = "EXECUTE AS 'alice'@'%.example.com' WITH NO REVERT"
     catalog = "SET CATALOG `external`"
     use = "USE `app`"
@@ -242,8 +278,6 @@ def test_impersonation_socket_order_and_cleanup(failure):
 
 
 def test_impersonation_session_shares_metadata_and_rewritten_query_and_poisoning():
-    from datus_db_core import DbImpersonation
-
     query = "SELECT 42 AS answer"
     bad_sql = "SELECT denied"
     with StallingMySQLServer(lambda _: False, reject=lambda sql: sql == bad_sql) as server:
@@ -275,16 +309,36 @@ def test_impersonation_session_shares_metadata_and_rewritten_query_and_poisoning
             connector.close()
 
 
-def test_impersonation_session_closes_on_normal_exit():
-    from datus_db_core import DbImpersonation
-
+def test_impersonation_session_reuses_socket_after_read_only_batch_and_closes_on_exit():
     with StallingMySQLServer(lambda _: False) as server:
         connector = StarRocksConnector({"username": "service", "port": server.port})
         try:
             with connector.impersonated_session(DbImpersonation("user", "alice")):
+                assert connector.execute_queries(["SELECT 1"]) == [[{"value": "1"}]]
                 assert connector.execute_query("SELECT 1", result_format="list").sql_return == [{"value": "1"}]
                 assert not server.socket_closed[0].is_set()
             assert server.socket_closed[0].wait(1)
             assert server.connections == 1
+            assert server.socket_statements[0][-3:] == ["SELECT 1", "COMMIT", "SELECT 1"]
+        finally:
+            connector.close()
+
+
+def test_impersonation_batch_rejects_write_after_read():
+    with StallingMySQLServer(lambda _: False) as server:
+        connector = StarRocksConnector({"username": "service", "port": server.port})
+        try:
+            with connector.impersonated_session(DbImpersonation("user", "alice")):
+                with pytest.raises(DatusDbException, match="read-only"):
+                    connector.execute_queries(["SELECT 1", "INSERT INTO t VALUES (1)"])
+                assert server.socket_closed[0].wait(1)
+            assert server.socket_statements == [
+                [
+                    "EXECUTE AS 'alice'@'%' WITH NO REVERT",
+                    "SET NAMES utf8mb4",
+                    "SET CATALOG `default_catalog`",
+                    "SELECT 1",
+                ]
+            ]
         finally:
             connector.close()

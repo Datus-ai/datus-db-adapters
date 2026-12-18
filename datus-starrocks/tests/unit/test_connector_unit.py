@@ -6,9 +6,10 @@ from unittest.mock import MagicMock, call, patch
 
 import pandas as pd
 import pytest
+from pymysql.cursors import SSCursor
 from sqlalchemy.exc import DBAPIError, OperationalError
 
-from datus_db_core import CatalogSupportMixin, DatusDbException, MaterializedViewSupportMixin
+from datus_db_core import CatalogSupportMixin, DatusDbException, DbImpersonation, MaterializedViewSupportMixin
 from datus_starrocks import StarRocksConfig, StarRocksConnector
 
 # ==================== Initialization Tests ====================
@@ -1213,5 +1214,52 @@ def test_impersonation_starrocks_blocks_user_sql_before_connecting():
                 )
             engine.assert_not_called()
             driver.assert_not_called()
+    finally:
+        connector.close()
+
+
+@pytest.mark.parametrize("stop_after", ["header", "row", "exhaustion"])
+def test_impersonated_csv_iterator_streams_and_releases_cursor(stop_after):
+    connector = StarRocksConnector({"username": "service"})
+    sql = "SELECT id FROM t"
+    try:
+        with patch("datus_starrocks.connector.ImpersonatedConnection") as connect:
+            raw = connect.return_value
+            cursor = MagicMock(spec=SSCursor, description=[("id",)])
+            cursor.__enter__.return_value = cursor
+            cursor.fetchone.side_effect = [(1,), (2,), (3,), None]
+            cursor.__iter__.return_value = iter(cursor.fetchone, None)
+            buffered = MagicMock(description=[("id",)])
+            buffered.fetchall.return_value = [(4,)]
+            raw.cursor.side_effect = [cursor, buffered]
+            buffered.__enter__.return_value = buffered
+
+            with connector.impersonated_session(DbImpersonation("user", "alice")):
+                stream = connector.execute_csv_iterator(sql, max_rows=2)
+                try:
+                    header = next(stream)
+                    raw.cursor.assert_called_once_with(SSCursor)
+                    assert tuple(header) == ("id",)
+                    cursor.execute.assert_called_once_with(sql)
+                    cursor.fetchone.assert_not_called()
+                    if stop_after != "header":
+                        assert tuple(next(stream)) == (1,)
+                        assert cursor.fetchone.call_count == 2
+                    if stop_after == "exhaustion":
+                        assert tuple(next(stream)) == (2,)
+                        assert cursor.fetchone.call_count == 2
+                        assert [tuple(row) for row in stream] == [(3,)]
+                        assert cursor.fetchone.call_count == 4
+                        cursor.close.assert_called_once_with()
+                finally:
+                    stream.close()
+
+                cursor.fetchall.assert_not_called()
+                cursor.close.assert_called_once_with()
+                raw.close.assert_not_called()
+                assert connector.execute_query("SELECT 4", result_format="list").sql_return == [{"id": 4}]
+                assert raw.cursor.call_args_list == [call(SSCursor), call()]
+            raw.close.assert_called_once_with()
+            connect.assert_called_once()
     finally:
         connector.close()

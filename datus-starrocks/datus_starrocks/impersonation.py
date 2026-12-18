@@ -1,9 +1,10 @@
 """Exclusive PyMySQL transport for StarRocks impersonation."""
 
-from contextlib import suppress
+from contextlib import closing, suppress
 from threading import Lock
 
 from pymysql.connections import Connection
+from pymysql.cursors import SSCursor
 from sqlalchemy.engine import IteratorResult
 from sqlalchemy.engine.result import SimpleResultMetaData
 
@@ -24,6 +25,14 @@ class ImpersonatedConnection(Connection):
 
 class ReadResult(IteratorResult):
     returns_rows = True
+
+    def _soft_close(self, hard: bool = False, **kwargs):
+        try:
+            close = getattr(self.iterator, "close", None)
+            if close is not None:
+                close()
+        finally:
+            super()._soft_close(hard=hard, **kwargs)
 
 
 class ImpersonatedSession:
@@ -46,12 +55,30 @@ class ImpersonatedSession:
     def execute_control(self, sql: str):
         self.connection.query(sql)
 
+    def commit(self):
+        self.connection.commit()
+
     def exec_driver_sql(self, sql: str, **kwargs):
         validate_impersonation_sql(sql, "starrocks")
+        execution_options = kwargs.get("execution_options") or {}
+        if execution_options.get("stream_results"):
+            return self._stream_result(sql)
         with self.connection.cursor() as cursor:
             cursor.execute(sql)
             columns = [column[0] for column in cursor.description or ()]
             return ReadResult(SimpleResultMetaData(columns), iter(cursor.fetchall()))
+
+    def _stream_result(self, sql: str) -> ReadResult:
+        def rows():
+            with closing(self.connection.cursor(SSCursor)) as cursor:
+                cursor.execute(sql)
+                yield [column[0] for column in cursor.description or ()]
+                for row in cursor:
+                    yield row
+
+        # Read metadata immediately, with the cursor already owned by the generator.
+        iterator = rows()
+        return ReadResult(SimpleResultMetaData(next(iterator)), iterator)
 
     def execute(self, statement):
         return self.exec_driver_sql(str(statement))
