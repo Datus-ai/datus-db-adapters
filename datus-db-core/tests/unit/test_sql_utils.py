@@ -476,3 +476,81 @@ def test_hive_show_pattern_matches_literal_names(name):
     assert re.fullmatch(expanded, "second_table")
     assert re.fullmatch(expanded, "unrelated_table") is None
     assert re.fullmatch(expanded, name + "_extra") is None
+
+
+@pytest.mark.parametrize("dialect", ["trino", "starrocks"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 'it''s;fine', \"semi;colon\", `a;b`",
+        "-- before ;\nSELECT 1 /* middle ; */; -- trailing ;\n/* after ; */",
+        "WITH t AS (SELECT 1 AS x) SELECT x FROM t",
+        "SHOW CREATE TABLE t",
+        "DESCRIBE t",
+        "DESC t",
+        "EXPLAIN SELECT * FROM t",
+    ],
+)
+def test_impersonation_sql_allows_one_read(dialect, sql):
+    from datus_db_core import validate_impersonation_sql
+
+    validate_impersonation_sql(sql, dialect)
+
+
+def test_impersonation_sql_accepts_starrocks_hash_comment():
+    from datus_db_core import validate_impersonation_sql
+
+    validate_impersonation_sql("SELECT 'a;b'; # trailing ;", "starrocks")
+
+
+@pytest.mark.parametrize("dialect", ["trino", "starrocks"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "",
+        "/* only a comment */",
+        "SELECT 1; /* split */ SELECT 2",
+        "SELECT 1; DROP TABLE t",
+        "SELECT 'unterminated;",
+        "INSERT INTO t VALUES (1)",
+        "UPDATE t SET x=1",
+        "DELETE FROM t",
+        "CREATE TABLE t (x INT)",
+        "DROP TABLE t",
+        "ALTER TABLE t ADD x INT",
+        "TRUNCATE TABLE t",
+        "CREATE TABLE t AS SELECT 1",
+        "REPLACE INTO t VALUES (1)",
+        "MERGE INTO t USING u ON t.id=u.id WHEN MATCHED THEN DELETE",
+        "GRANT SELECT ON t TO alice",
+        "REVOKE SELECT ON t FROM alice",
+        "EXECUTE AS 'alice'@'%' WITH NO REVERT",
+        "SET ROLE admin",
+        "RESET ROLE",
+        "SET SESSION AUTHORIZATION alice",
+        "USE ROLE admin",
+        "USE sales",
+        "SET x = 1",
+        "CALL write_data()",
+        "WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c",
+        "WITH c AS (SELECT 1) UPDATE t SET id=2",
+        "WITH c AS (SELECT 1) DELETE FROM t",
+        "WITH c AS (SELECT 1) CREATE TABLE t AS SELECT * FROM c",
+        "WITH c AS (DELETE FROM t RETURNING id) SELECT * FROM c",
+        "EXPLAIN ANALYZE INSERT INTO t SELECT 1",
+        "SELECT 1 INTO OUTFILE 'data.txt'",
+        "SELECT * FROM t FOR UPDATE",
+    ],
+)
+def test_impersonation_sql_rejects_unsafe_statement(dialect, sql):
+    from datus_db_core import DatusDbException, validate_impersonation_sql
+
+    with pytest.raises(DatusDbException, match="read-only"):
+        validate_impersonation_sql(sql, dialect)
+
+
+def test_impersonation_sql_rejects_executable_mysql_comment():
+    from datus_db_core import DatusDbException, validate_impersonation_sql
+
+    with pytest.raises(DatusDbException, match="read-only"):
+        validate_impersonation_sql("SELECT 1 /*!50000 INTO OUTFILE 'data.txt' */", "starrocks")

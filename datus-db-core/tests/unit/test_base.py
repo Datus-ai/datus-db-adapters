@@ -611,3 +611,23 @@ def test_in_filter_escapes_names_for_backend_string_rules(escape_backslash):
     rendered = list_to_in_str("AND name IN", [name], escape_backslash=escape_backslash)
     expected_name = "a\\\\''b" if escape_backslash else "a\\''b"
     assert rendered == "AND name IN ('" + expected_name + "')"
+
+
+def test_impersonation_reaches_validation_before_a_legacy_query_override():
+    from datus_db_core import DatusDbException, DbImpersonation, impersonation_scope
+
+    class LegacyConnector(ConcreteConnector):
+        def execute_query(self, sql):
+            pytest.fail("legacy driver entry point received an impersonated request")
+
+    connector = LegacyConnector(dialect="snowflake")
+    identity = DbImpersonation("user", "alice")
+    with pytest.raises(DatusDbException, match="snowflake does not support impersonation"):
+        connector.execute_query("SELECT 1", impersonation=identity)
+    with pytest.raises(DatusDbException, match="snowflake does not support impersonation"):
+        connector.execute({"sql_query": "SELECT 1"}, impersonation=identity)
+    with (
+        impersonation_scope(identity),
+        pytest.raises(DatusDbException, match="snowflake does not support impersonation"),
+    ):
+        connector.execute_query("SELECT 1")

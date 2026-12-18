@@ -4,7 +4,7 @@
 
 import threading
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, override
 
 from pandas import DataFrame
@@ -38,6 +38,7 @@ from datus_db_core import (
     parse_context_switch,
     parse_sql_type,
 )
+from datus_db_core.impersonation import DbImpersonation, get_active_impersonation, validate_impersonation_target
 
 logger = get_logger(__name__)
 
@@ -324,6 +325,9 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         than ``self.engine`` to avoid races when subclasses maintain multiple
         engines (e.g. PostgreSQL engine-per-database).
         """
+        if (identity := get_active_impersonation()) is not None:
+            validate_impersonation_target(self.dialect, identity)
+            raise DatusDbException(ErrorCode.DB_EXECUTION_ERROR, message="Impersonation cannot use the shared engine")
         self._prepare_connection()
         engine = self.engine
         if engine and self._owns_engine:
@@ -354,6 +358,9 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
     @override
     def connect(self):
         """Backward-compatible alias for _ensure_engine()."""
+        if (identity := get_active_impersonation()) is not None:
+            validate_impersonation_target(self.dialect, identity)
+            return
         self._ensure_engine()
 
     @contextmanager
@@ -532,8 +539,20 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         schema_name: str = "",
         *,
         query_timeout_seconds: int | None = None,
+        impersonation: DbImpersonation | None = None,
     ) -> ExecuteSQLResult:
         """Execute SELECT query."""
+        if impersonation is not None:
+            with self.impersonation_scope(impersonation):
+                return self.execute_query(
+                    sql,
+                    result_format,
+                    catalog_name,
+                    database_name,
+                    schema_name,
+                    query_timeout_seconds=query_timeout_seconds,
+                )
+        self._validate_impersonated_sql(sql)
         try:
             options = {}
             if query_timeout_seconds is not None:
@@ -587,19 +606,22 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
             from datus_db_core.query_timeout import validate_select_query_for_timeout
 
             validate_select_query_for_timeout(sql, self.dialect)
-        sql_type = parse_sql_type(sql, self.dialect)
-        if sql_type in (
-            SQLType.INSERT,
-            SQLType.UPDATE,
-            SQLType.DELETE,
-            SQLType.MERGE,
-            SQLType.CONTENT_SET,
-            SQLType.UNKNOWN,
-        ):
-            raise DatusDbException(
-                ErrorCode.DB_EXECUTION_ERROR,
-                message="Only SELECT and metadata queries are supported",
-            )
+        if get_active_impersonation() is not None:
+            self._validate_impersonated_sql(sql)
+        else:
+            sql_type = parse_sql_type(sql, self.dialect)
+            if sql_type in (
+                SQLType.INSERT,
+                SQLType.UPDATE,
+                SQLType.DELETE,
+                SQLType.MERGE,
+                SQLType.CONTENT_SET,
+                SQLType.UNKNOWN,
+            ):
+                raise DatusDbException(
+                    ErrorCode.DB_EXECUTION_ERROR,
+                    message="Only SELECT and metadata queries are supported",
+                )
 
         try:
             with self._conn(catalog_name=catalog_name, database_name=database_name, schema_name=schema_name) as conn:
@@ -1006,7 +1028,8 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         table_type: TABLE_TYPE = "table",
     ) -> List[Dict[str, str]]:
         """Get sample data from tables."""
-        self._inspector()
+        if get_active_impersonation() is None:
+            self._inspector()
         try:
             samples = []
             if not tables:
@@ -1088,19 +1111,18 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
                 result = conn.exec_driver_sql(
                     sql, execution_options={"no_parameters": True, "stream_results": True, "max_row_buffer": max_rows}
                 )
-                if result.returns_rows:
-                    if with_header:
-                        yield result.keys()
-                    while True:
-                        batch_rows = result.fetchmany(max_rows)
-                        if not batch_rows:
-                            break
-                        for row in batch_rows:
-                            yield row
-                else:
-                    if with_header:
-                        yield ()
-                    yield from []
+                try:
+                    with closing(result):
+                        if result.returns_rows:
+                            if with_header:
+                                yield result.keys()
+                            while batch_rows := result.fetchmany(max_rows):
+                                yield from batch_rows
+                        elif with_header:
+                            yield ()
+                except GeneratorExit:
+                    # The result is closed. Release the checkout normally on an early stop.
+                    return
         except Exception as e:
             raise self._handle_exception(e, sql, "streaming query") from e
 

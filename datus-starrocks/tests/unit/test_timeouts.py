@@ -6,9 +6,10 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import event
 
-from datus_db_core import DatusDbException, ErrorCode
+from datus_db_core import DatusDbException, DbImpersonation, ErrorCode
 from datus_mysql.testing import StallingMySQLServer
 from datus_starrocks import StarRocksConfig, StarRocksConnector
+from datus_starrocks.impersonation import ImpersonatedConnection
 
 
 @pytest.mark.parametrize(
@@ -33,6 +34,43 @@ def test_timeout_arguments_reach_real_driver(config, expected):
         assert tuple(args.get(key) for key in ("connect_timeout", "read_timeout", "write_timeout")) == expected
     finally:
         connector.close()
+
+
+@pytest.mark.parametrize(
+    "config, expected",
+    [
+        ({}, (30, 30, 30)),
+        ({"timeout_seconds": 7}, (7, 7, 7)),
+        (
+            {"timeout_seconds": 7, "connect_timeout_seconds": 2, "read_timeout_seconds": 3, "write_timeout_seconds": 4},
+            (2, 3, 4),
+        ),
+    ],
+)
+def test_impersonated_socket_timeouts(config, expected):
+    with StallingMySQLServer(lambda _: False) as server:
+        connector = StarRocksConnector(
+            {"username": "service", "port": server.port, "query_timeout_seconds": 5, **config}
+        )
+        try:
+            with patch("datus_starrocks.connector.ImpersonatedConnection", wraps=ImpersonatedConnection) as connect:
+                result = connector.execute_query("SELECT 1", impersonation=DbImpersonation("user", "alice"))
+            assert result.success, result.error
+            connect.assert_called_once()
+            args = connect.call_args.kwargs
+            assert tuple(args[key] for key in ("connect_timeout", "read_timeout", "write_timeout")) == expected
+            assert server.socket_closed[0].wait(1)
+            assert server.socket_statements == [
+                [
+                    "EXECUTE AS 'alice'@'%' WITH NO REVERT",
+                    "SET NAMES utf8mb4",
+                    "SET query_timeout = 5",
+                    "SET CATALOG `default_catalog`",
+                    "SELECT 1",
+                ]
+            ]
+        finally:
+            connector.close()
 
 
 @pytest.mark.parametrize(
@@ -160,3 +198,147 @@ def test_query_timeout_override_scope_applies_and_restores_starrocks_variable():
         ]
     finally:
         connector.close()
+
+
+@pytest.mark.parametrize("failure", [None, "impersonation", "use", "sql", "stall", "cancel"])
+def test_impersonation_socket_order_and_cleanup(failure):
+    from asyncio import CancelledError
+
+    from pymysql.constants import CLIENT
+
+    assume = "EXECUTE AS 'alice'@'%.example.com' WITH NO REVERT"
+    catalog = "SET CATALOG `external`"
+    use = "USE `app`"
+    query = "SELECT 42 AS answer"
+    rejected = {"impersonation": assume, "use": use, "sql": query}.get(failure)
+
+    rejected_once = False
+
+    def reject_once(sql):
+        nonlocal rejected_once
+        if sql == rejected and not rejected_once:
+            rejected_once = True
+            return True
+        return False
+
+    with StallingMySQLServer(lambda sql: failure in {"stall", "cancel"} and sql == query, reject=reject_once) as server:
+        connector = StarRocksConnector(
+            {"username": "service", "port": server.port, "timeout_seconds": 1, "catalog": "external", "database": "app"}
+        )
+        identity = DbImpersonation("user", "alice@%.example.com")
+        engine = connector._ensure_engine()
+        try:
+            with patch.object(engine, "connect", side_effect=AssertionError("shared pool checkout")) as checkout:
+                if failure == "cancel":
+                    execute_command = pymysql.connections.Connection._execute_command
+
+                    def cancel_after_send(raw, command, payload):
+                        execute_command(raw, command, payload)
+                        if payload == query.encode():
+                            assert server.stalled.wait(2)
+                            raise CancelledError()
+
+                    with patch.object(pymysql.connections.Connection, "_execute_command", cancel_after_send):
+                        with pytest.raises(CancelledError), connector.impersonated_session(identity):
+                            connector.execute_query(query, result_format="list")
+                else:
+                    started = time.monotonic()
+                    result = connector.execute_query(query, impersonation=identity, result_format="list")
+                    assert result.success is (failure is None), result.error
+                    if failure == "stall":
+                        assert server.stalled.is_set()
+                        assert time.monotonic() - started < 3
+                        assert "timed out" in result.error
+                    elif failure is None:
+                        assert result.sql_return == [{"answer": 42}]
+                    else:
+                        assert "Unknown system variable" in result.error
+
+                expected = [assume, "SET NAMES utf8mb4", catalog, use, query]
+                if rejected:
+                    expected = expected[: expected.index(rejected) + 1]
+                assert server.socket_statements == [expected]
+                assert server.socket_closed[0].wait(1)
+                assert server.handshake_flags[0] & CLIENT.CONNECT_WITH_DB == 0
+                recovery = connector.execute_query("SELECT 1", impersonation=DbImpersonation("user", "bob"))
+                assert recovery.success, recovery.error
+                assert server.socket_closed[1].wait(1)
+                assert server.socket_statements[1] == [
+                    "EXECUTE AS 'bob'@'%' WITH NO REVERT",
+                    "SET NAMES utf8mb4",
+                    catalog,
+                    use,
+                    "SELECT 1",
+                ]
+                assert server.handshake_flags[1] & CLIENT.CONNECT_WITH_DB == 0
+                checkout.assert_not_called()
+                assert connector.engine is engine
+        finally:
+            connector.close()
+
+
+def test_impersonation_session_shares_metadata_and_rewritten_query_and_poisoning():
+    query = "SELECT 42 AS answer"
+    bad_sql = "SELECT denied"
+    with StallingMySQLServer(lambda _: False, reject=lambda sql: sql == bad_sql) as server:
+        connector = StarRocksConnector({"username": "service", "port": server.port, "catalog": "external"})
+        try:
+            with connector.impersonated_session(DbImpersonation("user", "alice")):
+                assert connector.get_databases() == ["analytics"]
+                assert connector.execute_query(query, result_format="list").sql_return == [{"answer": 42}]
+                failure = connector.execute_query(bad_sql)
+                assert not failure.success
+                assert "Unknown system variable" in failure.error
+                assert server.socket_closed[0].wait(1)
+                failure = connector.execute_query("SELECT 2")
+                assert not failure.success
+                assert "closed" in failure.error
+                assert server.connections == 1
+            assert server.socket_statements == [
+                [
+                    "EXECUTE AS 'alice'@'%' WITH NO REVERT",
+                    "SET NAMES utf8mb4",
+                    "SET CATALOG `external`",
+                    "SHOW DATABASES FROM `external`",
+                    query,
+                    bad_sql,
+                ]
+            ]
+            assert connector.engine is None
+        finally:
+            connector.close()
+
+
+def test_impersonation_session_reuses_socket_after_read_only_batch_and_closes_on_exit():
+    with StallingMySQLServer(lambda _: False) as server:
+        connector = StarRocksConnector({"username": "service", "port": server.port})
+        try:
+            with connector.impersonated_session(DbImpersonation("user", "alice")):
+                assert connector.execute_queries(["SELECT 1"]) == [[{"value": "1"}]]
+                assert connector.execute_query("SELECT 1", result_format="list").sql_return == [{"value": "1"}]
+                assert not server.socket_closed[0].is_set()
+            assert server.socket_closed[0].wait(1)
+            assert server.connections == 1
+            assert server.socket_statements[0][-3:] == ["SELECT 1", "COMMIT", "SELECT 1"]
+        finally:
+            connector.close()
+
+
+def test_impersonation_batch_rejects_write_after_read():
+    with StallingMySQLServer(lambda _: False) as server:
+        connector = StarRocksConnector({"username": "service", "port": server.port})
+        try:
+            with connector.impersonated_session(DbImpersonation("user", "alice")):
+                with pytest.raises(DatusDbException, match="read-only"):
+                    connector.execute_queries(["SELECT 1", "INSERT INTO t VALUES (1)"])
+                assert server.socket_closed[0].wait(1)
+            assert server.socket_statements == [
+                [
+                    "EXECUTE AS 'alice'@'%' WITH NO REVERT",
+                    "SET NAMES utf8mb4",
+                    "SET CATALOG `default_catalog`",
+                    "SELECT 1",
+                ]
+            ]
+        finally:
+            connector.close()

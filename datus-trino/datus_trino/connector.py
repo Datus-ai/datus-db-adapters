@@ -2,17 +2,28 @@
 # Licensed under the Apache License, Version 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Set, Union, override
 
-from sqlalchemy import event
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine import URL, Connection, Engine
+from sqlalchemy.pool import NullPool
 from trino.auth import BasicAuthentication
 
-from datus_db_core import CatalogSupportMixin, MigrationTargetMixin, get_logger
+from datus_db_core import (
+    CatalogSupportMixin,
+    DatusDbException,
+    ErrorCode,
+    MigrationTargetMixin,
+    get_active_impersonation,
+    get_logger,
+    validate_impersonation_target,
+)
 from datus_sqlalchemy import SQLAlchemyConnector
 
 from .config import TrinoConfig
 from .handlers import connection_url
+from .impersonation import CoordinatorSession
 
 logger = get_logger(__name__)
 
@@ -31,6 +42,9 @@ class TrinoConnector(SQLAlchemyConnector, CatalogSupportMixin, MigrationTargetMi
 
     def _query_timeout_scope(self, conn: Connection, seconds: int):
         from datus_sqlalchemy.connector import temporary_query_setting
+
+        if get_active_impersonation() is not None:
+            return conn.info["impersonation_transport"].query_timeout(seconds)
 
         previous = conn.exec_driver_sql("SHOW SESSION LIKE 'query_max_run_time'").one()[1]
         escaped = str(previous).replace("'", "''")
@@ -89,6 +103,46 @@ class TrinoConnector(SQLAlchemyConnector, CatalogSupportMixin, MigrationTargetMi
         engine = super()._create_engine(connection_string, **options)
         event.listen(engine, "handle_error", self._invalidate_network_error)
         return engine
+
+    @contextmanager
+    def _conn(self, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
+        identity = get_active_impersonation()
+        if identity is None:
+            with super()._conn(catalog_name, database_name, schema_name) as connection:
+                yield connection
+            return
+
+        validate_impersonation_target(self.dialect, identity)
+        config = self.trino_config
+        if config.password and config.http_scheme != "https":
+            raise DatusDbException(
+                ErrorCode.DB_CONNECTION_FAILED, message="Trino impersonation with Basic Auth requires HTTPS"
+            )
+        url = connection_url(config)
+        origin = URL.create(config.http_scheme, host=url.host, port=url.port)
+        with CoordinatorSession(str(origin), self._connect_args["verify"], identity.target) as session:
+            engine = create_engine(
+                url,
+                poolclass=NullPool,
+                connect_args={
+                    **self._connect_args,
+                    "user": identity.target,
+                    "catalog": catalog_name or self.catalog_name,
+                    "schema": schema_name or database_name or self.schema_name,
+                    "http_session": session,
+                },
+            )
+
+            @event.listens_for(engine, "before_cursor_execute")
+            def guard_sql(conn, cursor, sql, parameters, context, executemany):
+                self._validate_impersonated_sql(sql)
+
+            try:
+                with engine.connect() as connection:
+                    connection.info["impersonation_transport"] = session
+                    yield connection
+            finally:
+                engine.dispose()
 
     # ==================== Context Manager Support ====================
 
@@ -201,8 +255,20 @@ class TrinoConnector(SQLAlchemyConnector, CatalogSupportMixin, MigrationTargetMi
                 for name in result.iloc[:, 0].tolist()
             ]
         except Exception as e:
+            if get_active_impersonation() is not None:
+                raise
             logger.warning(f"Failed to get views: {e}")
             return []
+
+    @override
+    def get_materialized_views(
+        self, catalog_name: str = "", database_name: str = "", schema_name: str = ""
+    ) -> List[str]:
+        # The Trino dialect does not implement materialized-view inspection.
+        # Avoid borrowing the shared inspector before discovering that.
+        if get_active_impersonation() is not None:
+            return []
+        return super().get_materialized_views(catalog_name, database_name, schema_name)
 
     def _show_create_definition(self, object_kind: str, catalog: str, schema: str, table: str) -> str:
         """Run `SHOW CREATE TABLE/VIEW` and return the first cell (the DDL text)."""
@@ -387,6 +453,8 @@ class TrinoConnector(SQLAlchemyConnector, CatalogSupportMixin, MigrationTargetMi
     @override
     def test_connection(self) -> bool:
         """Test the database connection."""
+        if get_active_impersonation() is not None:
+            return super().test_connection()
         try:
             return super().test_connection()
         finally:

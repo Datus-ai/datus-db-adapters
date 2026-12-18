@@ -7,6 +7,12 @@ from datus_db_core.config import ConnectionConfig
 from datus_db_core.constants import SQLType
 from datus_db_core.dialect_operations import DialectOperations
 from datus_db_core.exceptions import DatusDbException, ErrorCode
+from datus_db_core.impersonation import (
+    DbImpersonation,
+    get_active_impersonation,
+    impersonation_scope,
+    validate_impersonation_target,
+)
 from datus_db_core.logging import get_logger
 from datus_db_core.migration import MigrationTargetMixin
 from datus_db_core.mixins import (
@@ -25,6 +31,7 @@ from datus_db_core.sql_utils import (
     metadata_identifier,
     parse_context_switch,
     parse_sql_type,
+    validate_impersonation_sql,
 )
 
 __all__ = [
@@ -36,6 +43,11 @@ __all__ = [
     "DialectOperations",
     "DatusDbException",
     "ErrorCode",
+    "DbImpersonation",
+    "get_active_impersonation",
+    "impersonation_scope",
+    "validate_impersonation_target",
+    "validate_impersonation_sql",
     "get_logger",
     "CatalogSupportMixin",
     "MaterializedViewSupportMixin",
