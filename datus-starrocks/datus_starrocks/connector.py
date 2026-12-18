@@ -3,6 +3,7 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional, Set, Union, override
 
 from sqlalchemy import text
@@ -10,17 +11,23 @@ from sqlalchemy.exc import DBAPIError
 
 from datus_db_core import (
     CatalogSupportMixin,
+    DatusDbException,
+    DbImpersonation,
+    ErrorCode,
     ExecuteSQLResult,
     MaterializedViewSupportMixin,
     MigrationTargetMixin,
+    get_active_impersonation,
     get_logger,
     list_to_in_str,
     parse_context_switch,
     to_sql_literal,
+    validate_impersonation_target,
 )
 from datus_mysql import MySQLConnector
 
 from .config import StarRocksConfig
+from .impersonation import ImpersonatedConnection, ImpersonatedSession
 
 logger = get_logger(__name__)
 
@@ -52,6 +59,9 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
             raise TypeError(f"config must be StarRocksConfig or dict, got {type(config)}")
 
         self.starrocks_config = config
+        self._impersonated_session = ContextVar[ImpersonatedSession | None](
+            f"starrocks_impersonated_session_{id(self)}", default=None
+        )
 
         # Pass MySQL config to parent connector
         from datus_mysql import MySQLConfig
@@ -159,6 +169,83 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
             logger.debug(f"Switched database to: {database_name}")
 
     @contextmanager
+    def impersonated_session(self, impersonation: DbImpersonation):
+        """Keep metadata and query operations on one exclusive, request-local socket."""
+        user, host = validate_impersonation_target(self.dialect, impersonation)
+        if self._impersonated_session.get() is not None:
+            raise DatusDbException(
+                ErrorCode.DB_EXECUTION_ERROR, message="A StarRocks impersonated session is already active"
+            )
+
+        config = self.starrocks_config
+        raw = ImpersonatedConnection(
+            user,
+            host,
+            host=config.host,
+            port=config.port,
+            user=config.username,
+            password=config.password,
+            charset=config.charset,
+            autocommit=config.autocommit,
+            **{
+                name: getattr(config, f"{name}_seconds") or config.timeout_seconds
+                for name in ("connect_timeout", "read_timeout", "write_timeout")
+            },
+        )
+        session = ImpersonatedSession(raw, impersonation)
+        try:
+            if config.query_timeout_seconds is not None:
+                session.execute_control(self._query_timeout_sql())
+            with self.impersonation_scope(impersonation):
+                token = self._impersonated_session.set(session)
+                try:
+                    yield
+                finally:
+                    self._impersonated_session.reset(token)
+        finally:
+            session.close()
+
+    @contextmanager
+    def _use_impersonated_session(self, session, identity, catalog_name, database_name):
+        if session.identity != identity or session.invalidated:
+            raise DatusDbException(
+                ErrorCode.DB_EXECUTION_ERROR,
+                message="StarRocks impersonated session is closed or has a different identity",
+            )
+        if not session.in_use.acquire(blocking=False):
+            raise DatusDbException(ErrorCode.DB_EXECUTION_ERROR, message="StarRocks impersonated session is in use")
+        try:
+            if session.invalidated:
+                raise DatusDbException(ErrorCode.DB_EXECUTION_ERROR, message="StarRocks impersonated session is closed")
+            if session.context != (catalog_name, database_name):
+                if (
+                    session.context is None
+                    or session.context[0] != catalog_name
+                    or (session.context[1] and not database_name)
+                ):
+                    session.execute_control(f"SET CATALOG {self.quote_identifier(catalog_name)}")
+                if database_name:
+                    session.execute_control(f"USE {self.quote_identifier(database_name)}")
+                session.context = catalog_name, database_name
+            yield session
+        except BaseException:
+            session.close()
+            raise
+        finally:
+            session.in_use.release()
+
+    @contextmanager
+    def _query_timeout_scope(self, conn, seconds: int):
+        if not isinstance(conn, ImpersonatedSession):
+            with super()._query_timeout_scope(conn, seconds):
+                yield
+            return
+        previous = conn.exec_driver_sql("SELECT @@SESSION.query_timeout").scalar_one()
+        conn.execute_control(self._query_timeout_sql(seconds))
+        yield
+        conn.execute_control(f"SET SESSION query_timeout = {int(previous)}")
+
+    @contextmanager
     @override
     def _conn(self, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
         """Checkout a connection with catalog-aware context.
@@ -175,6 +262,27 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
         compared and applied consistently.
         """
         resolved_catalog = self._resolve_catalog(catalog_name) if catalog_name else ""
+        identity = get_active_impersonation()
+        session = self._impersonated_session.get()
+        if session is not None or identity is not None:
+            if identity is None:
+                raise DatusDbException(
+                    ErrorCode.DB_EXECUTION_ERROR, message="StarRocks session requires its impersonated identity"
+                )
+            catalog = resolved_catalog or self._resolve_catalog()
+            database = database_name or (
+                self.database_name if not resolved_catalog or catalog == self.catalog_name else ""
+            )
+            if session is None:
+                with self.impersonated_session(identity):
+                    exclusive = self._impersonated_session.get()
+                    assert exclusive is not None
+                    with self._use_impersonated_session(exclusive, identity, catalog, database) as connection:
+                        yield connection
+            else:
+                with self._use_impersonated_session(session, identity, catalog, database) as connection:
+                    yield connection
+            return
         if resolved_catalog and not database_name and resolved_catalog != self.catalog_name:
             effective_database = ""
             effective_schema = schema_name or self.schema_name
@@ -265,7 +373,7 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
         try:
             query_result = self._execute_pandas(query)
         except Exception as e:
-            if not allow_show_fallback:
+            if not allow_show_fallback or get_active_impersonation() is not None:
                 raise
             # A lost socket is not an information_schema compatibility error.
             # Preserve the timeout and avoid another request on a fresh connection.
@@ -384,6 +492,8 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
                 sql = f"{statement} {target}" + (f" {suffix}" if suffix else "")
                 return self._execute_pandas(sql, catalog_name=catalog_name)
             except Exception as e:
+                if get_active_impersonation() is not None:
+                    raise
                 if any(isinstance(error, DBAPIError) and error.connection_invalidated for error in (e, e.__cause__)):
                     raise
                 logger.debug(f"'{statement} {target}' failed: {e}")
@@ -429,6 +539,8 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
         try:
             query_result = self._execute_pandas(sql)
         except Exception as e:
+            if get_active_impersonation() is not None:
+                raise
             columns = self._show_columns(current_catalog, database_name, table_name)
             if columns is None:
                 raise
@@ -544,7 +656,7 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
             rows = self._get_metadata(table_type=table_type, catalog_name=catalog_name, database_name=database_name)
             return [self._qualify_name(row, database_name, schema_name) for row in rows]
         except Exception as exc:
-            if strict:
+            if strict or get_active_impersonation() is not None:
                 raise
             kind = "materialized views" if table_type == "mv" else "views"
             logger.warning(f"Failed to get {kind}: {exc}")

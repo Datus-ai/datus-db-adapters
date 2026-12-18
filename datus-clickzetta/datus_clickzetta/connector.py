@@ -16,13 +16,16 @@ import pyarrow as pa
 from datus_db_core import (
     TABLE_TYPE,
     DatusDbException,
+    DbImpersonation,
     ErrorCode,
     ExecuteSQLResult,
     SQLType,
+    get_active_impersonation,
     get_logger,
     metadata_identifier,
     parse_context_switch,
     parse_sql_type,
+    validate_impersonation_target,
 )
 
 try:
@@ -213,13 +216,19 @@ class ClickZettaConnector:
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
+    def _reject_impersonation(self, impersonation: DbImpersonation | None = None) -> None:
+        if (identity := impersonation or get_active_impersonation()) is not None:
+            validate_impersonation_target(self.dialect, identity)
+
     def _ensure_connection(self) -> Any:
+        self._reject_impersonation()
         if self._session is None or (time.time() - self._auth_timestamp) > self.AUTH_EXPIRATION_SECONDS:
             self.connect()
         return self._session  # type: ignore[return-value]
 
     def connect(self):
         """Initialize or refresh the ClickZetta session."""
+        self._reject_impersonation()
         try:
             self._session = Session.builder.configs(self._connection_config).create()
             self._auth_timestamp = time.time()
@@ -489,7 +498,10 @@ class ClickZettaConnector:
         catalog_name: str = "",
         database_name: str = "",
         schema_name: str = "",
+        *,
+        impersonation: DbImpersonation | None = None,
     ) -> ExecuteSQLResult:
+        self._reject_impersonation(impersonation)
         if catalog_name or database_name or schema_name:
             self.do_switch_context(catalog_name=catalog_name, database_name=database_name, schema_name=schema_name)
         try:
@@ -1027,7 +1039,13 @@ class ClickZettaConnector:
             dialect=self.dialect,
         )
 
-    def execute(self, input_params: Any, result_format: Optional[str] = None) -> ExecuteSQLResult:
+    def execute(
+        self,
+        input_params: Any,
+        result_format: Optional[str] = None,
+        *,
+        impersonation: DbImpersonation | None = None,
+    ) -> ExecuteSQLResult:
         """Execute a SQL query against the database.
 
         This method provides compatibility with the Datus CLI interface for SQL execution.
@@ -1040,6 +1058,7 @@ class ClickZettaConnector:
         Returns:
             ExecuteSQLResult containing the query results
         """
+        self._reject_impersonation(impersonation)
         # Handle different input types
         if isinstance(input_params, str):
             sql_query = input_params

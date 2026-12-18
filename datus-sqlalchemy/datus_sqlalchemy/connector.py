@@ -38,6 +38,7 @@ from datus_db_core import (
     parse_context_switch,
     parse_sql_type,
 )
+from datus_db_core.impersonation import DbImpersonation, get_active_impersonation, validate_impersonation_target
 
 logger = get_logger(__name__)
 
@@ -324,6 +325,9 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         than ``self.engine`` to avoid races when subclasses maintain multiple
         engines (e.g. PostgreSQL engine-per-database).
         """
+        if (identity := get_active_impersonation()) is not None:
+            validate_impersonation_target(self.dialect, identity)
+            raise DatusDbException(ErrorCode.DB_EXECUTION_ERROR, message="Impersonation cannot use the shared engine")
         self._prepare_connection()
         engine = self.engine
         if engine and self._owns_engine:
@@ -354,6 +358,9 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
     @override
     def connect(self):
         """Backward-compatible alias for _ensure_engine()."""
+        if (identity := get_active_impersonation()) is not None:
+            validate_impersonation_target(self.dialect, identity)
+            return
         self._ensure_engine()
 
     @contextmanager
@@ -532,8 +539,20 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         schema_name: str = "",
         *,
         query_timeout_seconds: int | None = None,
+        impersonation: DbImpersonation | None = None,
     ) -> ExecuteSQLResult:
         """Execute SELECT query."""
+        if impersonation is not None:
+            with self.impersonation_scope(impersonation):
+                return self.execute_query(
+                    sql,
+                    result_format,
+                    catalog_name,
+                    database_name,
+                    schema_name,
+                    query_timeout_seconds=query_timeout_seconds,
+                )
+        self._validate_impersonated_sql(sql)
         try:
             options = {}
             if query_timeout_seconds is not None:
@@ -587,19 +606,22 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
             from datus_db_core.query_timeout import validate_select_query_for_timeout
 
             validate_select_query_for_timeout(sql, self.dialect)
-        sql_type = parse_sql_type(sql, self.dialect)
-        if sql_type in (
-            SQLType.INSERT,
-            SQLType.UPDATE,
-            SQLType.DELETE,
-            SQLType.MERGE,
-            SQLType.CONTENT_SET,
-            SQLType.UNKNOWN,
-        ):
-            raise DatusDbException(
-                ErrorCode.DB_EXECUTION_ERROR,
-                message="Only SELECT and metadata queries are supported",
-            )
+        if get_active_impersonation() is not None:
+            self._validate_impersonated_sql(sql)
+        else:
+            sql_type = parse_sql_type(sql, self.dialect)
+            if sql_type in (
+                SQLType.INSERT,
+                SQLType.UPDATE,
+                SQLType.DELETE,
+                SQLType.MERGE,
+                SQLType.CONTENT_SET,
+                SQLType.UNKNOWN,
+            ):
+                raise DatusDbException(
+                    ErrorCode.DB_EXECUTION_ERROR,
+                    message="Only SELECT and metadata queries are supported",
+                )
 
         try:
             with self._conn(catalog_name=catalog_name, database_name=database_name, schema_name=schema_name) as conn:

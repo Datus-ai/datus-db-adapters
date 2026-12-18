@@ -133,3 +133,250 @@ def test_environment_and_readiness_retain_tls(monkeypatch, ca_file):
     assert conn.trino_config.verify is True
     assert conn.trino_config.http_scheme == "https"
     conn.close()
+
+
+@pytest.fixture(scope="module")
+def impersonation_certificates(tmp_path_factory):
+    import runpy
+
+    directory = tmp_path_factory.mktemp("trino-certificates")
+    generator = Path(__file__).resolve().parents[3] / "ci/integration/generate_tls.py"
+    runpy.run_path(str(generator))["generate"](directory)
+    return directory
+
+
+@pytest.fixture
+def impersonation_https(impersonation_certificates):
+    import json
+    import ssl
+    import threading
+    from contextlib import ExitStack
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(impersonation_certificates / "server.crt", impersonation_certificates / "server.key")
+    settings = {"mode": "success", "barrier": None, "observe": None}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def respond(self, status=200, content=None, headers=None):
+            body = b"" if content is None else json.dumps(content).encode()
+            self.send_response(status)
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def handle_request(self):
+            sql = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+            self.server.requests.append((self.command, self.path, sql, dict(self.headers)))
+            if self.server is untrusted:
+                self.respond(403)
+                return
+            if settings["observe"] is not None:
+                settings["observe"]()
+            user = self.headers.get("X-Trino-User")
+            mode = settings["mode"]
+            stat = {"id": user, "infoUri": trusted.origin + "/query", "stats": {}}
+            if self.command == "DELETE":
+                self.respond(204)
+            elif self.command == "GET":
+                if mode == "pagination":
+                    self.respond(503)
+                else:
+                    self.respond(content={**stat, "data": [[user]]})
+            elif mode in (401, 403):
+                self.respond(mode)
+            elif mode == "spooled":
+                self.respond(content={**stat, "data": {"segments": [{"uri": untrusted.origin + "/spool"}]}})
+            elif mode == "redirect":
+                self.respond(307, headers={"Location": untrusted.origin + "/v1/statement"})
+            elif sql.startswith("SELECT 'concurrent'") or mode in ("nextUri", "pagination"):
+                if settings["barrier"] is not None:
+                    settings["barrier"].wait(4)
+                origin = untrusted.origin if mode == "nextUri" else trusted.origin
+                self.respond(
+                    content={
+                        **stat,
+                        "nextUri": origin + "/page",
+                        "data": [[user]] if mode == "pagination" else [],
+                        "columns": [
+                            {
+                                "name": "value",
+                                "type": "varchar",
+                                "typeSignature": {"rawType": "varchar", "arguments": [{"kind": "LONG", "value": 128}]},
+                            }
+                        ],
+                    }
+                )
+            else:
+                names, data = (
+                    (
+                        ["column_name", "data_type", "is_nullable", "column_default", "comment"],
+                        ["id", "bigint", "NO", None, "identifier"],
+                    )
+                    if "information_schema.columns" in sql
+                    else (["value"], [user])
+                )
+                self.respond(
+                    content={
+                        **stat,
+                        "columns": [
+                            {
+                                "name": name,
+                                "type": "varchar",
+                                "typeSignature": {"rawType": "varchar", "arguments": [{"kind": "LONG", "value": 128}]},
+                            }
+                            for name in names
+                        ],
+                        "data": [data],
+                    }
+                )
+
+        do_POST = do_GET = do_DELETE = handle_request
+
+    with ExitStack() as stack:
+
+        def listen():
+            server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            server.origin = f"https://localhost:{server.server_port}"
+            server.requests = []
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            thread.start()
+            stack.callback(thread.join, 2)
+            stack.callback(server.shutdown)
+            return server
+
+        untrusted = listen()
+        trusted = listen()
+        config = {
+            "host": "localhost",
+            "port": trusted.server_port,
+            "http_scheme": "https",
+            "ca_cert": str(impersonation_certificates / "ca.crt"),
+            "username": "service",
+            "password": "service-pass",
+            "catalog": "lake",
+            "schema_name": "analytics",
+            "timeout_seconds": 6,
+            "query_timeout_seconds": 13,
+        }
+        yield trusted, untrusted, settings, config
+
+
+def test_impersonation_trino_concurrent_queries_and_metadata(impersonation_https):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from datus_db_core import DbImpersonation
+
+    trusted, untrusted, settings, config = impersonation_https
+    connector = TrinoConnector(config)
+    engine = connector._ensure_engine()
+    settings["barrier"] = Barrier(2)
+    observed_state = []
+    settings["observe"] = lambda: observed_state.append((connector.user, connector.engine))
+
+    def run(user):
+        return connector.execute_query("SELECT 'concurrent'", "list", impersonation=DbImpersonation("user", user))
+
+    try:
+        with patch.object(engine, "connect", side_effect=AssertionError("shared pool checkout")) as checkout:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                alice = executor.submit(run, "alice")
+                bob = executor.submit(run, "bob")
+                assert alice.result(timeout=10).sql_return == [{"value": "alice"}]
+                assert bob.result(timeout=10).sql_return == [{"value": "bob"}]
+
+            with connector.impersonation_scope(DbImpersonation("user", "alice")):
+                assert connector.get_catalogs() == ["alice"]
+                assert connector.get_schemas() == ["alice"]
+                assert connector.get_tables() == ["lake.analytics.alice"]
+                assert connector.get_views() == ["lake.analytics.alice"]
+                assert connector.get_schema(table_name="t") == [
+                    {
+                        "cid": 0,
+                        "name": "id",
+                        "type": "bigint",
+                        "nullable": False,
+                        "default_value": None,
+                        "pk": False,
+                        "comment": "identifier",
+                    }
+                ]
+            checkout.assert_not_called()
+        assert connector.user == "service"
+        assert connector.engine is engine
+        assert untrusted.requests == []
+        assert len(trusted.requests) == 9
+        assert observed_state == [("service", engine)] * 9
+        assert sorted((method, headers["X-Trino-User"]) for method, _, sql, headers in trusted.requests[:4]) == [
+            ("GET", "alice"),
+            ("GET", "bob"),
+            ("POST", "alice"),
+            ("POST", "bob"),
+        ]
+        assert [headers["X-Trino-User"] for _, _, _, headers in trusted.requests[4:]] == ["alice"] * 5
+        for _, _, _, headers in trusted.requests:
+            assert headers["Authorization"] == "Basic c2VydmljZTpzZXJ2aWNlLXBhc3M="
+            assert headers["X-Trino-Catalog"] == "lake"
+            assert headers["X-Trino-Schema"] == "analytics"
+            assert headers["X-Trino-Session"] == "query_max_run_time=13s"
+    finally:
+        connector.close()
+
+
+@pytest.mark.parametrize("mode", [401, 403, "redirect", "nextUri", "pagination", "wrong-ca", "spooled"])
+def test_impersonation_trino_fails_closed(impersonation_https, impersonation_certificates, mode):
+    from datus_db_core import DbImpersonation
+
+    trusted, untrusted, settings, config = impersonation_https
+    settings["mode"] = mode
+    if mode == "wrong-ca":
+        config["ca_cert"] = str(impersonation_certificates / "wrong-ca.crt")
+    connector = TrinoConnector(config)
+    try:
+        result = connector.execute_query("SELECT 42", impersonation=DbImpersonation("user", "alice"))
+        assert not result.success
+        expected = {
+            401: "401",
+            403: "403",
+            "redirect": "origin",
+            "nextUri": "origin",
+            "pagination": "503",
+            "wrong-ca": "CERTIFICATE_VERIFY_FAILED",
+            "spooled": "direct coordinator results",
+        }
+        assert expected[mode].lower() in result.error.lower()
+        assert untrusted.requests == []
+        assert [(method, path, sql) for method, path, sql, _ in trusted.requests] == {
+            "wrong-ca": [],
+            "pagination": [("POST", "/v1/statement", "SELECT 42"), ("GET", "/page", ""), ("DELETE", "/page", "")],
+        }.get(mode, [("POST", "/v1/statement", "SELECT 42")])
+        assert [headers["X-Trino-User"] for _, _, _, headers in trusted.requests] == ["alice"] * len(trusted.requests)
+        assert connector.engine is None
+    finally:
+        connector.close()
+
+
+def test_impersonation_trino_per_query_timeout_uses_request_header(impersonation_https):
+    from datus_db_core import DbImpersonation
+
+    trusted, _, _, config = impersonation_https
+    connector = TrinoConnector(config)
+    try:
+        with connector.impersonation_scope(DbImpersonation("user", "alice")):
+            assert connector.execute_query("SELECT 42", "list", query_timeout_seconds=4).sql_return == [
+                {"value": "alice"}
+            ]
+            assert connector.execute_query("SELECT 42", "list").sql_return == [{"value": "alice"}]
+        assert [(method, sql, headers["X-Trino-Session"]) for method, _, sql, headers in trusted.requests] == [
+            ("POST", "SELECT 42", "query_max_run_time=4s"),
+            ("POST", "SELECT 42", "query_max_run_time=13s"),
+        ]
+    finally:
+        connector.close()

@@ -160,3 +160,131 @@ def test_query_timeout_override_scope_applies_and_restores_starrocks_variable():
         ]
     finally:
         connector.close()
+
+
+@pytest.mark.parametrize("failure", [None, "impersonation", "use", "sql", "stall", "cancel"])
+def test_impersonation_socket_order_and_cleanup(failure):
+    from asyncio import CancelledError
+
+    from pymysql.constants import CLIENT
+
+    from datus_db_core import DbImpersonation
+
+    assume = "EXECUTE AS 'alice'@'%.example.com' WITH NO REVERT"
+    catalog = "SET CATALOG `external`"
+    use = "USE `app`"
+    query = "SELECT 42 AS answer"
+    rejected = {"impersonation": assume, "use": use, "sql": query}.get(failure)
+
+    rejected_once = False
+
+    def reject_once(sql):
+        nonlocal rejected_once
+        if sql == rejected and not rejected_once:
+            rejected_once = True
+            return True
+        return False
+
+    with StallingMySQLServer(lambda sql: failure in {"stall", "cancel"} and sql == query, reject=reject_once) as server:
+        connector = StarRocksConnector(
+            {"username": "service", "port": server.port, "timeout_seconds": 1, "catalog": "external", "database": "app"}
+        )
+        identity = DbImpersonation("user", "alice@%.example.com")
+        engine = connector._ensure_engine()
+        try:
+            with patch.object(engine, "connect", side_effect=AssertionError("shared pool checkout")) as checkout:
+                if failure == "cancel":
+                    execute_command = pymysql.connections.Connection._execute_command
+
+                    def cancel_after_send(raw, command, payload):
+                        execute_command(raw, command, payload)
+                        if payload == query.encode():
+                            assert server.stalled.wait(2)
+                            raise CancelledError()
+
+                    with patch.object(pymysql.connections.Connection, "_execute_command", cancel_after_send):
+                        with pytest.raises(CancelledError), connector.impersonated_session(identity):
+                            connector.execute_query(query, result_format="list")
+                else:
+                    started = time.monotonic()
+                    result = connector.execute_query(query, impersonation=identity, result_format="list")
+                    assert result.success is (failure is None), result.error
+                    if failure == "stall":
+                        assert server.stalled.is_set()
+                        assert time.monotonic() - started < 3
+                        assert "timed out" in result.error
+                    elif failure is None:
+                        assert result.sql_return == [{"answer": 42}]
+                    else:
+                        assert "Unknown system variable" in result.error
+
+                expected = [assume, "SET NAMES utf8mb4", catalog, use, query]
+                if rejected:
+                    expected = expected[: expected.index(rejected) + 1]
+                assert server.socket_statements == [expected]
+                assert server.socket_closed[0].wait(1)
+                assert server.handshake_flags[0] & CLIENT.CONNECT_WITH_DB == 0
+                recovery = connector.execute_query("SELECT 1", impersonation=DbImpersonation("user", "bob"))
+                assert recovery.success, recovery.error
+                assert server.socket_closed[1].wait(1)
+                assert server.socket_statements[1] == [
+                    "EXECUTE AS 'bob'@'%' WITH NO REVERT",
+                    "SET NAMES utf8mb4",
+                    catalog,
+                    use,
+                    "SELECT 1",
+                ]
+                assert server.handshake_flags[1] & CLIENT.CONNECT_WITH_DB == 0
+                checkout.assert_not_called()
+                assert connector.engine is engine
+        finally:
+            connector.close()
+
+
+def test_impersonation_session_shares_metadata_and_rewritten_query_and_poisoning():
+    from datus_db_core import DbImpersonation
+
+    query = "SELECT 42 AS answer"
+    bad_sql = "SELECT denied"
+    with StallingMySQLServer(lambda _: False, reject=lambda sql: sql == bad_sql) as server:
+        connector = StarRocksConnector({"username": "service", "port": server.port, "catalog": "external"})
+        try:
+            with connector.impersonated_session(DbImpersonation("user", "alice")):
+                assert connector.get_databases() == ["analytics"]
+                assert connector.execute_query(query, result_format="list").sql_return == [{"answer": 42}]
+                failure = connector.execute_query(bad_sql)
+                assert not failure.success
+                assert "Unknown system variable" in failure.error
+                assert server.socket_closed[0].wait(1)
+                failure = connector.execute_query("SELECT 2")
+                assert not failure.success
+                assert "closed" in failure.error
+                assert server.connections == 1
+            assert server.socket_statements == [
+                [
+                    "EXECUTE AS 'alice'@'%' WITH NO REVERT",
+                    "SET NAMES utf8mb4",
+                    "SET CATALOG `external`",
+                    "SHOW DATABASES FROM `external`",
+                    query,
+                    bad_sql,
+                ]
+            ]
+            assert connector.engine is None
+        finally:
+            connector.close()
+
+
+def test_impersonation_session_closes_on_normal_exit():
+    from datus_db_core import DbImpersonation
+
+    with StallingMySQLServer(lambda _: False) as server:
+        connector = StarRocksConnector({"username": "service", "port": server.port})
+        try:
+            with connector.impersonated_session(DbImpersonation("user", "alice")):
+                assert connector.execute_query("SELECT 1", result_format="list").sql_return == [{"value": "1"}]
+                assert not server.socket_closed[0].is_set()
+            assert server.socket_closed[0].wait(1)
+            assert server.connections == 1
+        finally:
+            connector.close()

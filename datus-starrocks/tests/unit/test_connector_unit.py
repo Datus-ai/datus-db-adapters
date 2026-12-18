@@ -1178,3 +1178,40 @@ def test_targeted_ddl_escapes_identifier_and_name_filter():
     result = connector.get_tables_with_ddl(tables=[name], database_name="db`x")
     assert result[0]["table_name"] == name and result[0]["definition"] == "CREATE TABLE quoted_name (id BIGINT)"
     assert len(queries) == 2
+
+
+def test_impersonation_invalid_starrocks_target_never_reaches_driver():
+    from types import SimpleNamespace
+
+    connector = StarRocksConnector({"username": "service"})
+    try:
+        with (
+            patch("pymysql.connections.Connection.connect") as driver,
+            patch.object(connector, "_ensure_engine") as engine,
+        ):
+            with pytest.raises(DatusDbException, match="impersonation target"):
+                connector.execute_query("SELECT 1", impersonation=SimpleNamespace(mode="user", target="alice@"))
+            engine.assert_not_called()
+            driver.assert_not_called()
+    finally:
+        connector.close()
+
+
+def test_impersonation_starrocks_blocks_user_sql_before_connecting():
+    from types import SimpleNamespace
+
+    connector = StarRocksConnector({"username": "service"})
+    try:
+        with (
+            patch("pymysql.connections.Connection.connect") as driver,
+            patch.object(connector, "_ensure_engine") as engine,
+        ):
+            with pytest.raises(DatusDbException, match="read-only"):
+                connector.execute(
+                    {"sql_query": "EXECUTE AS 'admin'@'%' WITH NO REVERT"},
+                    impersonation=SimpleNamespace(mode="user", target="alice"),
+                )
+            engine.assert_not_called()
+            driver.assert_not_called()
+    finally:
+        connector.close()

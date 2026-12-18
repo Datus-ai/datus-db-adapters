@@ -3,14 +3,24 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
+from inspect import signature
 from typing import Any, Dict, Iterator, List, Literal, Optional, Set, Tuple
 
 from datus_db_core.config import ConnectionConfig
 from datus_db_core.constants import SQLType
+from datus_db_core.exceptions import DatusDbException, ErrorCode
+from datus_db_core.impersonation import (
+    DbImpersonation,
+    get_active_impersonation,
+    impersonation_scope,
+    validate_impersonation_target,
+)
 from datus_db_core.logging import get_logger
 from datus_db_core.models import TABLE_TYPE, ExecuteSQLInput, ExecuteSQLResult
-from datus_db_core.sql_utils import metadata_identifier, parse_sql_type
+from datus_db_core.sql_utils import metadata_identifier, parse_sql_type, validate_impersonation_sql
 
 logger = get_logger(__name__)
 
@@ -18,9 +28,31 @@ logger = get_logger(__name__)
 _UNSET = object()
 
 
+def _reject_unsupported_impersonation(method):
+    @wraps(method)
+    def wrapped(self, *args, impersonation: DbImpersonation | None = None, **kwargs):
+        if (identity := impersonation or get_active_impersonation()) is not None:
+            validate_impersonation_target(self.dialect, identity)
+            raise DatusDbException(
+                ErrorCode.COMMON_UNSUPPORTED, message="This query entry point does not support impersonation"
+            )
+        return method(self, *args, **kwargs)
+
+    return wrapped
+
+
 class BaseSqlConnector(ABC):
     supports_streaming_read = False
     supports_query_timeout_override = False
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # Legacy SDK connectors override these entry points and own their transport.
+        # Reject an identity before entering those overrides, including direct calls.
+        for name in ("execute", "execute_query"):
+            method = cls.__dict__.get(name)
+            if method is not None and "impersonation" not in signature(method).parameters:
+                setattr(cls, name, _reject_unsupported_impersonation(method))
 
     def iter_query_batches(self, sql: str, batch_size: int = 5000):
         """Yield Arrow tables without materializing the full query result.
@@ -126,6 +158,18 @@ class BaseSqlConnector(ABC):
         escaped = name.replace('"', '""')
         return f'"{escaped}"'
 
+    @contextmanager
+    def impersonation_scope(self, impersonation: DbImpersonation | None) -> Iterator[None]:
+        if impersonation is not None:
+            validate_impersonation_target(self.dialect, impersonation)
+        with impersonation_scope(impersonation):
+            yield
+
+    def _validate_impersonated_sql(self, sql: str) -> None:
+        if (impersonation := get_active_impersonation()) is not None:
+            validate_impersonation_target(self.dialect, impersonation)
+            validate_impersonation_sql(sql, self.dialect)
+
     def execute(
         self,
         input_params: Any,
@@ -133,6 +177,8 @@ class BaseSqlConnector(ABC):
         catalog_name: str = "",
         database_name: str = "",
         schema_name: str = "",
+        *,
+        impersonation: DbImpersonation | None = None,
     ) -> ExecuteSQLResult:
         self.validate_input(input_params)
         if isinstance(input_params, dict):
@@ -146,6 +192,9 @@ class BaseSqlConnector(ABC):
             for k, v in [("catalog_name", catalog_name), ("database_name", database_name), ("schema_name", schema_name)]
             if v
         }
+        if (identity := impersonation or get_active_impersonation()) is not None:
+            validate_impersonation_target(self.dialect, identity)
+            return self._call_with_ctx(self.execute_query, sql_query, ctx, result_format, impersonation=impersonation)
         try:
             sql_type = parse_sql_type(sql_query, self.dialect)
             if sql_type == SQLType.INSERT:
@@ -229,8 +278,11 @@ class BaseSqlConnector(ABC):
         schema_name: str = "",
         *,
         query_timeout_seconds: int | None = None,
+        impersonation: DbImpersonation | None = None,
     ) -> ExecuteSQLResult:
-        """Execute one query, optionally overriding its deadline on supporting connectors."""
+        """Execute one query, optionally overriding its deadline or identity."""
+        if (identity := impersonation or get_active_impersonation()) is not None:
+            validate_impersonation_target(self.dialect, identity)
         raise NotImplementedError()
 
     def execute_explain(

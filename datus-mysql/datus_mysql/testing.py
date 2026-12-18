@@ -12,6 +12,8 @@ import threading
 from contextlib import AbstractContextManager
 from typing import Any, Callable, Self
 
+from pymysql.constants import CLIENT
+
 
 class StallingMySQLServer(AbstractContextManager):
     """Minimal protocol peer with independent timeout and connection witnesses.
@@ -43,6 +45,9 @@ class StallingMySQLServer(AbstractContextManager):
         self.safety_timeout = safety_timeout
         self.statements: list[str] = []
         self.connections = 0
+        self.handshake_flags: list[int] = []
+        self.socket_statements: list[list[str]] = []
+        self.socket_closed: list[threading.Event] = []
         self.stalled = threading.Event()
         self.client_closed = threading.Event()
         self._stop = threading.Event()
@@ -105,7 +110,7 @@ class StallingMySQLServer(AbstractContextManager):
         if self.stall_handshake and not self.stalled.is_set():
             self._stall(conn)
             return
-        capabilities = 0x00088205  # protocol 4.1, secure connection, plugin auth
+        capabilities = 0x00088205 | CLIENT.CONNECT_WITH_DB  # protocol 4.1, secure connection, plugin auth
         if self.ssl_context is not None:
             capabilities |= 0x800  # CLIENT_SSL
         handshake = (
@@ -127,7 +132,8 @@ class StallingMySQLServer(AbstractContextManager):
         if tls:
             wrapped = self.ssl_context.wrap_socket(conn, server_side=True)
             conn = wrapped
-            self._receive(conn)
+            authentication = self._receive(conn)
+        self.handshake_flags.append(int.from_bytes(authentication[:4], "little"))
         try:
             self._packet(conn, ok, 3 if tls else 2)
             self._queries(conn, ok)
@@ -139,12 +145,14 @@ class StallingMySQLServer(AbstractContextManager):
         while not self._stop.is_set():
             packet = self._receive(conn)
             if packet[0] == 1:  # COM_QUIT
+                self.socket_closed[-1].set()
                 return
             if packet[0] != 3:  # COM_PING, etc.
                 self._packet(conn, ok, 1)
                 continue
             sql = packet[1:].decode()
             self.statements.append(sql)
+            self.socket_statements[-1].append(sql)
             if not self.stalled.is_set() and self.stall(sql):
                 self._stall(conn)
                 return
@@ -152,7 +160,9 @@ class StallingMySQLServer(AbstractContextManager):
                 self._packet(conn, b"\xff" + struct.pack("<H", 1193) + b"#HY000Unknown system variable", 1)
                 continue
             normalized = sql.upper()
-            if normalized.startswith("SELECT"):
+            if normalized.startswith("SHOW DATABASES FROM"):
+                self._result(conn, b"analytics", name=b"Database")
+            elif normalized.startswith("SELECT"):
                 value = b"1"
                 if "VERSION()" in normalized:
                     value = b"8.0.36"
@@ -177,6 +187,7 @@ class StallingMySQLServer(AbstractContextManager):
         while conn.recv(1024):
             pass
         self.client_closed.set()
+        self.socket_closed[-1].set()
 
     def _serve(self) -> None:
         while not self._stop.is_set():
@@ -185,10 +196,14 @@ class StallingMySQLServer(AbstractContextManager):
             except TimeoutError:
                 continue
             with conn:
+                self.socket_statements.append([])
+                self.socket_closed.append(threading.Event())
                 self.connections += 1
                 conn.settimeout(self.safety_timeout)
                 try:
                     self._session(conn)
-                except (EOFError, OSError):
+                except EOFError:
+                    self.socket_closed[-1].set()
+                except OSError:
                     # Includes the intentional safety timeout on an unbounded client.
                     pass
