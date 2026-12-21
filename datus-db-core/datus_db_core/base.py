@@ -42,6 +42,7 @@ def _reject_unsupported_impersonation(method):
 
 
 class BaseSqlConnector(ABC):
+    supports_impersonation = False
     supports_streaming_read = False
     supports_query_timeout_override = False
 
@@ -161,12 +162,20 @@ class BaseSqlConnector(ABC):
     @contextmanager
     def impersonation_scope(self, impersonation: DbImpersonation | None) -> Iterator[None]:
         if impersonation is not None:
+            self._require_impersonation_support()
             validate_impersonation_target(self.dialect, impersonation)
         with impersonation_scope(impersonation):
             yield
 
+    def _require_impersonation_support(self) -> None:
+        if not self.supports_impersonation:
+            raise DatusDbException(
+                ErrorCode.COMMON_UNSUPPORTED, message=f"{self.dialect} does not support impersonation"
+            )
+
     def _validate_impersonated_sql(self, sql: str) -> None:
         if (impersonation := get_active_impersonation()) is not None:
+            self._require_impersonation_support()
             validate_impersonation_target(self.dialect, impersonation)
             validate_impersonation_sql(sql, self.dialect)
 
@@ -194,6 +203,7 @@ class BaseSqlConnector(ABC):
         }
         if (identity := impersonation or get_active_impersonation()) is not None:
             validate_impersonation_target(self.dialect, identity)
+            self._require_impersonation_support()
             return self._call_with_ctx(self.execute_query, sql_query, ctx, result_format, impersonation=impersonation)
         try:
             sql_type = parse_sql_type(sql_query, self.dialect)

@@ -7,6 +7,8 @@ from typing import Any, Dict, Optional
 
 import sqlglot
 from sqlglot import expressions
+from sqlglot.dialects.clickhouse import ClickHouse
+from sqlglot.dialects.postgres import Postgres
 from sqlglot.dialects.starrocks import StarRocks
 from sqlglot.dialects.trino import Trino
 from sqlglot.expressions import Table
@@ -14,6 +16,7 @@ from sqlglot.tokens import TokenType
 
 from datus_db_core.constants import SQLType
 from datus_db_core.exceptions import DatusDbException, ErrorCode
+from datus_db_core.impersonation import impersonation_dialect
 from datus_db_core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -338,33 +341,57 @@ class _StarRocksReadTokenizer(StarRocks.Tokenizer):
     COMMENTS = [*StarRocks.Tokenizer.COMMENTS, "#"]
 
 
+class _PostgresReadTokenizer(Postgres.Tokenizer):
+    COMMANDS = set()
+
+
+class _ClickHouseReadTokenizer(ClickHouse.Tokenizer):
+    COMMANDS = set()
+
+
+_IMPERSONATION_PARSERS = {
+    "trino": (Trino, _TrinoReadTokenizer),
+    "starrocks": (StarRocks, _StarRocksReadTokenizer),
+    "postgresql": (Postgres, _PostgresReadTokenizer),
+    "clickhouse": (ClickHouse, _ClickHouseReadTokenizer),
+}
+
+
 def validate_impersonation_sql(sql: str, dialect: str) -> None:
     """Require one read-only statement, validating nested query bodies too."""
     error = DatusDbException(
         ErrorCode.DB_EXECUTION_ERROR, message="Impersonation requires a single read-only SQL statement"
     )
-    parser_dialect, tokenizer = (
-        (Trino, _TrinoReadTokenizer) if dialect == "trino" else (StarRocks, _StarRocksReadTokenizer)
-    )
+    dialect = impersonation_dialect(dialect)
+    parser_dialect, tokenizer = _IMPERSONATION_PARSERS[dialect]
+    user_mode = dialect in {"trino", "starrocks"}
     try:
         tokens = tokenizer(dialect=parser_dialect()).tokenize(sql)
         if dialect == "starrocks" and any(
             comment.startswith(("!", "M!")) for token in tokens for comment in token.comments
         ):
             raise error
-        if tokens and tokens[-1].token_type == TokenType.SEMICOLON:
+        if user_mode and tokens and tokens[-1].token_type == TokenType.SEMICOLON:
             tokens.pop()
         if not tokens or any(token.token_type == TokenType.SEMICOLON for token in tokens):
             raise error
         first = tokens[0].text.upper()
-        if first in {"SHOW", "DESCRIBE", "DESC"} and len(tokens) > 1:
+        if user_mode and first in {"SHOW", "DESCRIBE", "DESC"} and len(tokens) > 1:
+            return
+        if not user_mode and tokens[0].token_type == TokenType.SHOW:
+            # SQLGlot treats these dialects' SHOW syntax as an opaque command.
+            # The full token stream still has to be a single metadata statement.
+            if len(tokens) < 2 or any(token.token_type == TokenType.INTO for token in tokens):
+                raise error
             return
         if first == "EXPLAIN":
-            tokens = _explain_query_tokens(tokens)
-        if not tokens or tokens[0].token_type not in (TokenType.SELECT, TokenType.WITH):
+            tokens = _explain_query_tokens(tokens, dialect)
+        describe = dialect == "clickhouse" and tokens and tokens[0].token_type in {TokenType.DESCRIBE, TokenType.DESC}
+        if not tokens or (not describe and tokens[0].token_type not in {TokenType.SELECT, TokenType.WITH}):
             raise error
         (query,) = parser_dialect().parser().parse(tokens, sql)
-        if not isinstance(query, (expressions.Select, expressions.SetOperation)):
+        read_types = (expressions.Describe,) if describe else (expressions.Select, expressions.SetOperation)
+        if not isinstance(query, read_types):
             raise error
         if (
             query.find(
@@ -377,13 +404,22 @@ def validate_impersonation_sql(sql: str, dialect: str) -> None:
             is not None
         ):
             raise error
+        if dialect == "postgresql" and any(
+            function.name.casefold() == "set_config" for function in query.find_all(expressions.Anonymous)
+        ):
+            raise error
     except (sqlglot.errors.SqlglotError, ValueError) as exc:
         raise error from exc
 
 
-def _explain_query_tokens(tokens):
+def _explain_query_tokens(tokens, dialect):
     index = 1
-    while index < len(tokens) and tokens[index].text.upper() in {"ANALYZE", "VERBOSE", "LOGICAL", "COSTS"}:
+    modifiers = {"ANALYZE", "VERBOSE", "LOGICAL", "COSTS"}
+    if dialect == "clickhouse":
+        modifiers = {"AST", "SYNTAX", "PLAN", "PIPELINE", "ESTIMATE"}
+        if [token.text.upper() for token in tokens[1:3]] == ["QUERY", "TREE"]:
+            index = 3
+    while index < len(tokens) and tokens[index].text.upper() in modifiers:
         index += 1
     if index < len(tokens) and tokens[index].token_type == TokenType.L_PAREN:
         # Trino EXPLAIN options (TYPE/FORMAT) precede the statement.

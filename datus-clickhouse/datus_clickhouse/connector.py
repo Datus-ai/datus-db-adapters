@@ -3,11 +3,15 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 from contextlib import contextmanager
+from types import MappingProxyType
 from typing import Any, Dict, Iterator, List, Optional, Set, Union, override
 
 from pydantic import BaseModel, Field
+from requests import Session
+from requests.exceptions import RequestException
 from sqlalchemy import event
 from sqlalchemy.engine import URL, Connection, Engine
+from sqlalchemy.pool import NullPool
 
 from datus_db_core import (
     TABLE_TYPE,
@@ -16,13 +20,41 @@ from datus_db_core import (
     MigrationTargetMixin,
     get_logger,
     list_to_in_str,
+    validate_impersonation_sql,
+    validate_impersonation_target,
 )
+from datus_db_core.impersonation import get_active_impersonation
 from datus_sqlalchemy import SQLAlchemyConnector
 
 from .config import ClickHouseConfig
 from .handlers import connection_url
 
 logger = get_logger(__name__)
+
+
+class _RoleSession(Session):
+    """Own streamed responses as well as the HTTP connection pool."""
+
+    _response = None
+
+    def send(self, request, **kwargs):
+        if self._response is not None:
+            self._response.close()
+            self._response = None
+        kwargs["allow_redirects"] = False
+        response = super().send(request, **kwargs)
+        self._response = response
+        if response.is_redirect:
+            raise RequestException("ClickHouse rejected an impersonated HTTP redirect")
+        return response
+
+    def close(self):
+        try:
+            if self._response is not None:
+                self._response.close()
+                self._response = None
+        finally:
+            super().close()
 
 
 class TableMetadataNames(BaseModel):
@@ -103,7 +135,14 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
             }
         )
 
+    supports_impersonation = True
     supports_query_timeout_override = True
+
+    @property
+    def supports_streaming_read(self) -> bool:
+        if get_active_impersonation() is not None:
+            return True  # The scoped HTTP transport enables driver streaming.
+        return super().supports_streaming_read
 
     @contextmanager
     def _query_timeout_scope(self, conn: Connection, seconds: int) -> Iterator[None]:
@@ -112,7 +151,8 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
         # an explicit SETTINGS clause in the statement after the request settings.
         transport = conn.connection.driver_connection.transport
         previous = transport.ch_settings
-        transport.ch_settings = {**previous, "max_execution_time": seconds}
+        settings = {**previous, "max_execution_time": seconds}
+        transport.ch_settings = MappingProxyType(settings) if get_active_impersonation() is not None else settings
         try:
             yield
         finally:
@@ -122,6 +162,52 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
         engine = super()._create_engine(connection_string, **options)
         event.listen(engine, "handle_error", self._invalidate_network_error)
         return engine
+
+    @contextmanager
+    def _conn(self, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
+        identity = get_active_impersonation()
+        if identity is None:
+            with super()._conn(catalog_name, database_name, schema_name) as conn:
+                yield conn
+            return
+
+        role = validate_impersonation_target(self.dialect, identity)
+        if self._connection_parameters is not None:
+            # A custom do_connect callback can return before bind_role runs.
+            raise DatusDbException(
+                ErrorCode.DB_EXECUTION_ERROR,
+                message="ClickHouse impersonation does not support custom connection_parameters",
+            )
+        database = database_name or self.database_name
+        url = connection_url(self.config).set(database=database)
+        with _RoleSession() as session:
+            engine = self._create_engine(url, poolclass=NullPool)
+
+            @event.listens_for(engine, "do_connect")
+            def bind_role(dialect, connection_record, args, parameters):
+                parameters.update(
+                    http_session=session,
+                    stream=True,
+                    # readonly=2 blocks all DDL/DML writes at the ClickHouse engine level
+                    # while allowing read-time query settings such as join_use_nulls and max_execution_time.
+                    ch_settings={**self._connect_args["ch_settings"], "role": role, "readonly": 2},
+                )
+
+            @event.listens_for(engine, "connect", insert=True)
+            def freeze_settings(connection, connection_record):
+                transport = connection.transport
+                transport.ch_settings = MappingProxyType(transport.ch_settings)
+
+            try:
+                with engine.connect() as conn:
+
+                    @event.listens_for(conn, "before_cursor_execute")
+                    def guard_sql(connection, cursor, sql, parameters, context, executemany):
+                        validate_impersonation_sql(sql, "clickhouse")
+
+                    yield conn
+            finally:
+                engine.dispose()
 
     # ==================== System Resources ====================
 
@@ -144,6 +230,11 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
         return f"`{escaped}`"
 
     # ==================== Metadata Retrieval ====================
+
+    def _read_metadata(self, sql: str, database_name: str):
+        if get_active_impersonation() is not None:
+            return self._execute_pandas(sql, database_name=database_name)
+        return self._execute_pandas(sql)
 
     def _get_metadata(
         self,
@@ -186,7 +277,7 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
             f"WHERE {where} {type_filter} {list_to_in_str('AND TABLE_NAME IN', tables, escape_backslash=True)}"
         )
 
-        query_result = self._execute_pandas(query)
+        query_result = self._read_metadata(query, database_name)
 
         # Normalize column names to handle case variations across ClickHouse versions
         query_result.columns = [c.upper() for c in query_result.columns]
@@ -208,7 +299,7 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
             )
         return result
 
-    def _show_create(self, full_name: str, create_type: str) -> str:
+    def _show_create(self, full_name: str, create_type: str, database_name: str = "") -> str:
         """
         Execute SHOW CREATE statement to get DDL.
 
@@ -220,7 +311,7 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
             DDL statement as string
         """
         sql = f"SHOW CREATE {create_type} {full_name}"
-        ddl_result = self._execute_pandas(sql)
+        ddl_result = self._read_metadata(sql, database_name)
         if not ddl_result.empty:
             column_map = {str(col).lower(): col for col in ddl_result.columns}
             if "statement" in column_map:
@@ -263,7 +354,7 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
 
             # Get DDL
             try:
-                ddl = self._show_create(full_name, metadata_config.show_create_table)
+                ddl = self._show_create(full_name, metadata_config.show_create_table, meta["database_name"])
             except Exception as e:
                 logger.warning(f"Could not get DDL for {full_name}: {e}")
                 ddl = f"-- DDL not available for {meta['table_name']}"
@@ -295,6 +386,25 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
             self._qualify_name(meta, database_name, schema_name)
             for meta in self._get_metadata("table", catalog_name, database_name)
         ]
+
+    @override
+    def get_views(self, catalog_name: str = "", database_name: str = "", schema_name: str = "") -> List[str]:
+        if get_active_impersonation() is None:
+            return super().get_views(catalog_name, database_name, schema_name)
+        return [
+            self._qualify_name(meta, database_name, schema_name)
+            for meta in self._get_metadata("view", catalog_name, database_name)
+        ]
+
+    @override
+    def get_materialized_views(
+        self, catalog_name: str = "", database_name: str = "", schema_name: str = ""
+    ) -> List[str]:
+        if get_active_impersonation() is None:
+            return super().get_materialized_views(catalog_name, database_name, schema_name)
+        # The HTTP dialect has no materialized-view reflection. Keep it out of
+        # the inspector, including when the generic sample path probes for it.
+        return []
 
     @override
     def get_tables_with_ddl(
@@ -342,7 +452,7 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
 
         # Use DESCRIBE to get schema
         sql = f"DESCRIBE {full_table_name}"
-        query_result = self._execute_pandas(sql)
+        query_result = self._read_metadata(sql, database_name)
 
         result = []
         for i in range(len(query_result)):
@@ -363,6 +473,16 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
     @override
     def get_databases(self, catalog_name: str = "", include_sys: bool = False) -> List[str]:
         """Get list of databases (ClickHouse uses schemas as databases)."""
+        if get_active_impersonation() is not None:
+            # Query information_schema.TABLES instead of SHOW DATABASES so roles with
+            # table-level SELECT grants do not fail with 497 ACCESS_DENIED (SHOW DATABASES ON db.*).
+            result = self._execute_pandas(
+                "SELECT DISTINCT table_schema FROM information_schema.TABLES ORDER BY table_schema"
+            )
+            databases = [] if result.empty else result.iloc[:, 0].tolist()
+            if not include_sys:
+                databases = [name for name in databases if name.lower() not in self._sys_databases()]
+            return databases
         return super().get_schemas(catalog_name=catalog_name, include_sys=include_sys)
 
     @override
@@ -380,7 +500,7 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
     @override
     def do_switch_context(self, conn, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
         """Apply database context to a connection using USE statement."""
-        if database_name:
+        if database_name and get_active_impersonation() is None:
             from sqlalchemy import text
 
             conn.execute(text(f"USE {self.quote_identifier(database_name)}"))
@@ -422,7 +542,7 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
                     table_name=table_name,
                 )
                 sql = f"SELECT * FROM {full_name} LIMIT {top_n}"
-                df = self._execute_pandas(sql)
+                df = self._read_metadata(sql, database_name)
                 if not df.empty:
                     result.append(
                         {
@@ -445,7 +565,7 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
         for meta in metadata:
             full_name = self.full_name(database_name=meta["database_name"], table_name=meta["table_name"])
             sql = f"SELECT * FROM {full_name} LIMIT {top_n}"
-            df = self._execute_pandas(sql)
+            df = self._read_metadata(sql, meta["database_name"])
             if not df.empty:
                 result.append(
                     {

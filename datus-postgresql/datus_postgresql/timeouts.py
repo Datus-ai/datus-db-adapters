@@ -56,13 +56,13 @@ class SocketDeadline:
             self.socket.close()
 
 
-def configure_timeouts(engine: Engine, seconds: float, query_seconds: int) -> None:
+def configure_timeouts(engine: Engine, seconds: float, query_seconds: int | None) -> None:
     """Install connection-local initialization, checkout and pre-ping deadlines.
 
     Args:
         engine: Engine whose physical connections should receive these bounds.
         seconds: Socket lease budget, including fetches and pool reset.
-        query_seconds: Server statement timeout, in seconds.
+        query_seconds: Server statement timeout in seconds, or None for transaction-local setup.
     """
     key = "datus_socket_deadline"
 
@@ -112,6 +112,9 @@ def configure_timeouts(engine: Engine, seconds: float, query_seconds: int) -> No
                     TimeoutError("Database socket operation timed out"),
                     connection_invalidated=True,
                 )
+
+    if query_seconds is None:
+        return
 
     @event.listens_for(engine, "connect")
     def statement_deadline(connection: Any, record: ConnectionPoolEntry) -> None:
