@@ -11,8 +11,6 @@ from datus_db_core import DatusDbException
         "mysql",
         "doris",
         "tidb",
-        "postgresql",
-        "clickhouse",
         "snowflake",
         "duckdb",
         "sqlite",
@@ -116,3 +114,45 @@ def test_impersonation_scope_restores_outer_identity_after_error():
         with impersonation_scope(None):
             assert get_active_impersonation() is None
     assert get_active_impersonation() is None
+
+
+@pytest.mark.parametrize(
+    ("dialect", "target"),
+    [
+        ("postgresql", 'Reader "A"'),
+        ("postgres", "数" * 21),
+        ("postgresql", "a" * 63),
+        ("clickhouse", "Reader-A.+@%/"),
+    ],
+)
+def test_role_impersonation_preserves_valid_target(dialect, target):
+    from datus_db_core import DbImpersonation, validate_impersonation_target
+
+    assert validate_impersonation_target(dialect, DbImpersonation("role", target)) == target
+
+
+@pytest.mark.parametrize("target", ["", "*", "a\0b", "a\tb", "a\x7fb", "a\x85b", "none", "NoNe", "a" * 64, "数" * 22])
+def test_postgresql_rejects_invalid_role(target):
+    from datus_db_core import DbImpersonation, validate_impersonation_target
+
+    with pytest.raises(DatusDbException, match="impersonation target"):
+        validate_impersonation_target("postgresql", DbImpersonation("role", target))
+
+
+@pytest.mark.parametrize("target", ["", "a b", "é", *[f"a{char}b" for char in "\0\t\x7f*,'\"`;\\?&="]])
+def test_clickhouse_rejects_invalid_role(target):
+    from datus_db_core import DbImpersonation, validate_impersonation_target
+
+    with pytest.raises(DatusDbException, match="impersonation target"):
+        validate_impersonation_target("clickhouse", DbImpersonation("role", target))
+
+
+@pytest.mark.parametrize(
+    ("dialect", "mode"),
+    [("postgres", "user"), ("postgresql", "user"), ("clickhouse", "user"), ("starrocks", "role")],
+)
+def test_impersonation_mode_is_specific_to_dialect(dialect, mode):
+    from datus_db_core import DbImpersonation, validate_impersonation_target
+
+    with pytest.raises(DatusDbException, match="impersonation mode"):
+        validate_impersonation_target(dialect, DbImpersonation(mode, "reader"))

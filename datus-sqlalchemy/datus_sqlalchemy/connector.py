@@ -147,14 +147,23 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
 
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
-        if parse_sql_type(sql, self.dialect) not in (SQLType.SELECT, SQLType.METADATA_SHOW):
+        self._validate_impersonated_sql(sql)
+        identity = get_active_impersonation()
+        role_scoped = identity is not None and identity.mode == "role"
+        sql_type = parse_sql_type(sql, self.dialect)
+        if sql_type not in (SQLType.SELECT, SQLType.METADATA_SHOW):
             raise ValueError("Only read-only queries can be streamed")
         if not self.supports_streaming_read:
             raise NotImplementedError("This SQLAlchemy driver does not provide bounded streaming reads")
         try:
             with self._conn() as conn:
                 result = conn.exec_driver_sql(
-                    sql, execution_options={"no_parameters": True, "stream_results": True, "max_row_buffer": batch_size}
+                    sql,
+                    execution_options={
+                        "no_parameters": True,
+                        "stream_results": not role_scoped or sql_type == SQLType.SELECT,
+                        "max_row_buffer": batch_size,
+                    },
                 )
                 complete = False
                 try:
@@ -171,7 +180,7 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
                     if not emitted:
                         yield pa.table({column: pa.array([], type=pa.null()) for column in columns})
                 finally:
-                    if complete:
+                    if complete or role_scoped:
                         result.close()
                     else:
                         # Closing an active MySQL SSCursor drains every unread
@@ -359,6 +368,7 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
     def connect(self):
         """Backward-compatible alias for _ensure_engine()."""
         if (identity := get_active_impersonation()) is not None:
+            self._require_impersonation_support()
             validate_impersonation_target(self.dialect, identity)
             return
         self._ensure_engine()
@@ -645,12 +655,19 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         """Apply a query deadline after checkout and only while executing the SELECT."""
         raise NotImplementedError(f"{self.dialect} does not support a per-query timeout override")
 
+    @staticmethod
+    def _reject_role_impersonated_write() -> None:
+        identity = get_active_impersonation()
+        if identity is not None and identity.mode == "role":
+            raise DatusDbException(ErrorCode.DB_EXECUTION_ERROR, message="Impersonation forbids writes and batches")
+
     @override
     def execute_insert(
         self, sql: str, catalog_name: str = "", database_name: str = "", schema_name: str = ""
     ) -> ExecuteSQLResult:
         """Execute INSERT statement."""
         try:
+            self._reject_role_impersonated_write()
             with self._conn(catalog_name=catalog_name, database_name=database_name, schema_name=schema_name) as conn:
                 res = conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
                 conn.commit()
@@ -682,6 +699,7 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
     ) -> ExecuteSQLResult:
         """Execute UPDATE statement."""
         try:
+            self._reject_role_impersonated_write()
             with self._conn(catalog_name=catalog_name, database_name=database_name, schema_name=schema_name) as conn:
                 res = conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
                 conn.commit()
@@ -701,6 +719,7 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
     ) -> ExecuteSQLResult:
         """Execute DELETE statement."""
         try:
+            self._reject_role_impersonated_write()
             with self._conn(catalog_name=catalog_name, database_name=database_name, schema_name=schema_name) as conn:
                 res = conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
                 conn.commit()
@@ -720,6 +739,7 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
     ) -> ExecuteSQLResult:
         """Execute DDL statement (CREATE, ALTER, DROP, etc.)."""
         try:
+            self._reject_role_impersonated_write()
             with self._conn(catalog_name=catalog_name, database_name=database_name, schema_name=schema_name) as conn:
                 res = conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
                 conn.commit()
@@ -797,6 +817,7 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
     ) -> ExecuteSQLResult:
         """Execute query and return Arrow table."""
         try:
+            self._validate_impersonated_sql(sql)
             with self._conn(catalog_name=catalog_name, database_name=database_name, schema_name=schema_name) as conn:
                 result = conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
                 if result.returns_rows:
@@ -831,6 +852,7 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
     def execute_content_set(self, sql: str) -> ExecuteSQLResult:
         """Execute USE/SET commands."""
         try:
+            self._reject_role_impersonated_write()
             with self._conn() as conn:
                 conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
                 conn.commit()
@@ -855,6 +877,7 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         self, queries: List[str], catalog_name: str = "", database_name: str = "", schema_name: str = ""
     ) -> List[Any]:
         """Execute multiple queries on a single connection (batch atomicity)."""
+        self._reject_role_impersonated_write()
         results = []
         try:
             with self._conn(catalog_name=catalog_name, database_name=database_name, schema_name=schema_name) as conn:
@@ -1107,9 +1130,21 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
         until the generator is garbage-collected.
         """
         try:
+            self._validate_impersonated_sql(sql)
+            # PostgreSQL named cursors cannot declare a cursor for SHOW or EXPLAIN.
+            stream_results = not (
+                get_active_impersonation() is not None
+                and self.dialect == "postgresql"
+                and parse_sql_type(sql, self.dialect) != SQLType.SELECT
+            )
             with self._conn(catalog_name=catalog_name, database_name=database_name, schema_name=schema_name) as conn:
                 result = conn.exec_driver_sql(
-                    sql, execution_options={"no_parameters": True, "stream_results": True, "max_row_buffer": max_rows}
+                    sql,
+                    execution_options={
+                        "no_parameters": True,
+                        "stream_results": stream_results,
+                        "max_row_buffer": max_rows,
+                    },
                 )
                 try:
                     with closing(result):

@@ -3,30 +3,36 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from typing import Any, Dict, List, Optional, Set, Tuple, Union, override
 from urllib.parse import quote_plus
 
 from pydantic import BaseModel, Field
-from sqlalchemy import text
-from sqlalchemy.engine import URL, Connection, Engine
+from sqlalchemy import event, text
+from sqlalchemy.engine import URL, Connection, Engine, make_url
+from sqlalchemy.pool import NullPool
 from sqlglot.dialects.postgres import Postgres
 from sqlglot.tokens import TokenType
 
 from datus_db_core import (
     TABLE_TYPE,
     DatusDbException,
+    DbImpersonation,
     ErrorCode,
     MigrationTargetMixin,
     get_logger,
     list_to_in_str,
+    validate_impersonation_sql,
+    validate_impersonation_target,
 )
+from datus_db_core.impersonation import get_active_impersonation
 from datus_sqlalchemy import SQLAlchemyConnector
 from datus_sqlalchemy.auth import configure_database_connection
 
 from .config import PostgreSQLConfig
 
 logger = get_logger(__name__)
+_LOCAL_TIMEOUT = object()
 
 
 class TableMetadataNames(BaseModel):
@@ -110,23 +116,39 @@ class PostgreSQLConnector(SQLAlchemyConnector, MigrationTargetMixin):
         configure_database_connection(self, config, connect_args, dialect="postgresql")
 
     @property
+    def supports_impersonation(self) -> bool:
+        # Greenplum currently inherits the PostgreSQL dialect name.
+        return type(self) is PostgreSQLConnector and self.dialect == "postgresql"
+
+    @property
+    def supports_streaming_read(self) -> bool:
+        if get_active_impersonation() is not None:
+            self._require_impersonation_support()
+            return True
+        return super().supports_streaming_read
+
+    @property
     def supports_query_timeout_override(self) -> bool:
         return self.dialect in {"postgresql", "greenplum"} and not self.config.aurora
 
     def _query_timeout_scope(self, conn: Connection, seconds: int):
         # The SELECT shares this transaction. Checkout cleanup rolls it back,
         # releasing the local setting without a second server-variable change.
-        conn.exec_driver_sql(f"SET LOCAL statement_timeout = {seconds * 1000}").close()
+        sql = f"SET LOCAL statement_timeout = {seconds * 1000}"
+        if get_active_impersonation() is not None:
+            conn.exec_driver_sql(sql, execution_options={"datus_local_timeout": _LOCAL_TIMEOUT}).close()
+        else:
+            conn.exec_driver_sql(sql).close()
         return nullcontext()
 
-    def _create_engine(self, connection_string: str | URL, **options: Any) -> Engine:
+    def _create_engine(self, connection_string: str | URL, *, scoped_role: bool = False, **options: Any) -> Engine:
         from .timeouts import configure_timeouts
 
         engine = super()._create_engine(connection_string, **options)
         configure_timeouts(
             engine,
             self.config.read_timeout_seconds or self.config.timeout_seconds,
-            self.config.query_timeout_seconds or self.config.timeout_seconds,
+            None if scoped_role else (self.config.query_timeout_seconds or self.config.timeout_seconds),
         )
         return engine
 
@@ -766,6 +788,8 @@ class PostgreSQLConnector(SQLAlchemyConnector, MigrationTargetMixin):
         so each database gets its own engine with connection pool.
         Uses LRU eviction (max 8 engines) to avoid holding too many connections.
         """
+        if get_active_impersonation() is not None:
+            raise DatusDbException(ErrorCode.DB_EXECUTION_ERROR, message="Impersonation cannot use the shared engine")
         db = database_name or self.database_name
         self._prepare_connection()
         with self._engine_lock:
@@ -790,6 +814,51 @@ class PostgreSQLConnector(SQLAlchemyConnector, MigrationTargetMixin):
                     logger.warning(f"Error disposing evicted engine: {e}")
             return engine
 
+    @contextmanager
+    def impersonated_session(self, impersonation: DbImpersonation):
+        """Scope the role to this request; each checkout owns its read-only transaction."""
+        with self.impersonation_scope(impersonation):
+            yield
+
+    @contextmanager
+    def _role_conn(self, identity: DbImpersonation, database: str, schema: str):
+        self._require_impersonation_support()
+        role = validate_impersonation_target(self.dialect, identity)
+        url = make_url(self.connection_string).set(database=database)
+        engine = self._create_engine(url, scoped_role=True, poolclass=NullPool, pool_reset_on_return=None)
+        try:
+            with engine.connect() as conn:
+                try:
+                    # SQLAlchemy 2.0 autobegins a transaction on first statement;
+                    # SET TRANSACTION READ ONLY switches it to read-only without a nested BEGIN.
+                    conn.exec_driver_sql("SET TRANSACTION READ ONLY").close()
+                    conn.exec_driver_sql(
+                        f"SET LOCAL ROLE {self.quote_identifier(role)}", execution_options={"no_parameters": True}
+                    ).close()
+                    with closing(conn.exec_driver_sql("SELECT CURRENT_USER, SESSION_USER")) as result:
+                        current_user, session_user = result.one()
+                    if current_user != role or current_user == session_user:
+                        raise DatusDbException(
+                            ErrorCode.DB_PERMISSION_DENIED, message="PostgreSQL role verification failed"
+                        )
+                    if schema:
+                        conn.exec_driver_sql(
+                            f"SET LOCAL search_path TO {self.quote_identifier(schema)}",
+                            execution_options={"no_parameters": True},
+                        ).close()
+                    self._query_timeout_scope(conn, self.config.query_timeout_seconds or self.config.timeout_seconds)
+
+                    @event.listens_for(conn, "before_cursor_execute")
+                    def guard_sql(connection, cursor, sql, parameters, context, executemany):
+                        if context.execution_options.get("datus_local_timeout") is not _LOCAL_TIMEOUT:
+                            validate_impersonation_sql(sql, "postgresql")
+
+                    yield conn
+                finally:
+                    conn.rollback()
+        finally:
+            engine.dispose()
+
     @override
     def _conn(self, catalog_name: str = "", database_name: str = "", schema_name: str = ""):
         """Checkout connection from the correct per-database engine. Thread-safe.
@@ -797,7 +866,8 @@ class PostgreSQLConnector(SQLAlchemyConnector, MigrationTargetMixin):
         Overrides base _conn() to avoid writing to shared self.engine.
         Each thread gets a connection from the engine matching its database_name.
         """
-        from contextlib import contextmanager
+        if (identity := get_active_impersonation()) is not None:
+            return self._role_conn(identity, database_name or self.database_name, schema_name or self.schema_name)
 
         @contextmanager
         def _pg_conn():

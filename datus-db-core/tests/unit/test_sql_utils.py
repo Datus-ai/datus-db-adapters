@@ -554,3 +554,91 @@ def test_impersonation_sql_rejects_executable_mysql_comment():
 
     with pytest.raises(DatusDbException, match="read-only"):
         validate_impersonation_sql("SELECT 1 /*!50000 INTO OUTFILE 'data.txt' */", "starrocks")
+
+
+@pytest.mark.parametrize(
+    ("dialect", "sql"),
+    [
+        ("postgres", "SELECT $$a;b$$ AS label"),
+        ("postgresql", "SELECT 1 /* a /* nested ; */ comment */"),
+        ("postgresql", "WITH c AS (SELECT 1) SELECT * FROM c"),
+        ("postgresql", "EXPLAIN (VERBOSE, COSTS OFF) SELECT 1"),
+        ("postgresql", "SHOW search_path"),
+        ("postgresql", "SELECT 'set_config' AS label"),
+        ("clickhouse", "SELECT 1 AS `a;b`"),
+        ("clickhouse", "WITH c AS (SELECT 1) SELECT * FROM c"),
+        ("clickhouse", "SHOW CREATE VIEW db.v"),
+        ("clickhouse", "DESCRIBE TABLE db.t"),
+        ("clickhouse", "DESC db.t"),
+        ("clickhouse", "EXPLAIN PLAN SELECT 1"),
+    ],
+)
+def test_role_impersonation_allows_read_only_sql(dialect, sql):
+    from datus_db_core import validate_impersonation_sql
+
+    validate_impersonation_sql(sql, dialect)
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "clickhouse"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 1;",
+        "SELECT 1; SELECT 2",
+        "SET ROLE admin",
+        "GRANT SELECT ON t TO reader",
+        "REVOKE SELECT ON t FROM reader",
+        "DROP TABLE t",
+        "EXPLAIN INSERT INTO t SELECT 1",
+        "WITH c AS (DELETE FROM t RETURNING id) SELECT * FROM c",
+        "SELECT * FROM t INTO OUTFILE 'dump.csv'",
+    ],
+)
+def test_role_impersonation_rejects_non_read_only_sql(dialect, sql):
+    from datus_db_core import DatusDbException, validate_impersonation_sql
+
+    with pytest.raises(DatusDbException, match="read-only"):
+        validate_impersonation_sql(sql, dialect)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT SET_CONFIG('application_name', 'changed', false)",
+        """SELECT pg_catalog."set_config"('application_name', 'changed', false)""",
+        "EXPLAIN (ANALYZE TRUE) SELECT set_config('application_name', 'changed', false)",
+        "SELECT * FROM t FOR SHARE",
+        "RESET ROLE",
+        "DO $$ BEGIN NULL; END $$",
+        "CALL p()",
+        "COPY t TO STDOUT",
+        "PREPARE p AS SELECT 1",
+        "EXECUTE p",
+        "DISCARD ALL",
+        "COMMIT",
+        "ROLLBACK",
+        "LOCK TABLE t",
+        "DESCRIBE t",
+    ],
+)
+def test_postgresql_role_impersonation_rejects_session_changes(sql):
+    from datus_db_core import DatusDbException, validate_impersonation_sql
+
+    with pytest.raises(DatusDbException, match="read-only"):
+        validate_impersonation_sql(sql, "postgresql")
+
+
+@pytest.mark.parametrize("sql", ["SYSTEM FLUSH LOGS", "ATTACH TABLE t", "DETACH TABLE t", "KILL QUERY", "EXECUTE AS u"])
+def test_clickhouse_role_impersonation_rejects_server_commands(sql):
+    from datus_db_core import DatusDbException, validate_impersonation_sql
+
+    with pytest.raises(DatusDbException, match="read-only"):
+        validate_impersonation_sql(sql, "clickhouse")
+
+
+@pytest.mark.parametrize("dialect", ["greenplum", "gaussdb", "hologres", "dws", "unknown"])
+def test_impersonation_sql_rejects_unlisted_dialect(dialect):
+    from datus_db_core import DatusDbException, validate_impersonation_sql
+
+    with pytest.raises(DatusDbException, match="does not support impersonation"):
+        validate_impersonation_sql("SELECT 1", dialect)

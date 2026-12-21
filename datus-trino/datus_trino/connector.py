@@ -38,6 +38,7 @@ class TrinoConnector(SQLAlchemyConnector, CatalogSupportMixin, MigrationTargetMi
     This connector implements CatalogSupportMixin for catalog management.
     """
 
+    supports_impersonation = True
     supports_query_timeout_override = True
 
     def _query_timeout_scope(self, conn: Connection, seconds: int):

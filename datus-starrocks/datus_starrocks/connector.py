@@ -43,6 +43,7 @@ class StarRocksConnector(MySQLConnector, CatalogSupportMixin, MaterializedViewSu
     start with catalog-qualified information_schema (e.g. `catalog.information_schema.TABLES`).
     """
 
+    supports_impersonation = True
     supports_strict_view_listing = True
 
     def __init__(self, config: Union[StarRocksConfig, dict]):
