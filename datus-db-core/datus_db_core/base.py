@@ -170,7 +170,7 @@ class BaseSqlConnector(ABC):
     def _require_impersonation_support(self) -> None:
         if not self.supports_impersonation:
             raise DatusDbException(
-                ErrorCode.COMMON_UNSUPPORTED, message=f"{self.dialect} adapter does not support impersonation"
+                ErrorCode.COMMON_UNSUPPORTED, message=f"{self.dialect} does not support impersonation"
             )
 
     def _validate_impersonated_sql(self, sql: str) -> None:

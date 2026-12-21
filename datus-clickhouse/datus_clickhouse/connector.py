@@ -172,6 +172,12 @@ class ClickHouseConnector(SQLAlchemyConnector, MigrationTargetMixin):
             return
 
         role = validate_impersonation_target(self.dialect, identity)
+        if self._connection_parameters is not None:
+            # A custom do_connect callback can return before bind_role runs.
+            raise DatusDbException(
+                ErrorCode.DB_EXECUTION_ERROR,
+                message="ClickHouse impersonation does not support custom connection_parameters",
+            )
         database = database_name or self.database_name
         url = connection_url(self.config).set(database=database)
         with _RoleSession() as session:

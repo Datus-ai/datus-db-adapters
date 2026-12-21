@@ -1,6 +1,8 @@
 import socket
+import struct
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from time import monotonic
 from unittest.mock import Mock
 
 import psycopg2
@@ -261,3 +263,132 @@ def test_postgresql_socket_deadline_closes_role_connection_without_replay(pg_bou
     outcomes.clear()
     assert connector.execute_query("SELECT 10", impersonation=identity).success
     assert len(connections) == 2
+
+
+def _pg_message(kind, payload):
+    return kind + struct.pack("!I", 4 + len(payload)) + payload
+
+
+def _pg_rows(*fields):
+    """Describe a result with zero or one text-format row."""
+    count = struct.pack("!H", len(fields))
+    description = count + b"".join(
+        name.encode() + b"\0" + struct.pack("!IhIhih", 0, 0, oid, -1, -1, 0) for name, oid, _ in fields
+    )
+    if fields[0][2] is None:
+        return _pg_message(b"T", description) + _pg_message(b"C", b"SELECT 0\0")
+    values = [value.encode() for _, _, value in fields]
+    data = count + b"".join(struct.pack("!I", len(value)) + value for value in values)
+    return _pg_message(b"T", description) + _pg_message(b"D", data) + _pg_message(b"C", b"SELECT 1\0")
+
+
+def _serve_postgresql_connection(listener, peer_timeout, stalled_sql):
+    """Serve only startup and the simple-query exchanges the real driver needs."""
+    connection, _ = listener.accept()
+    with connection, connection.makefile("rb") as stream:
+        connection.settimeout(peer_timeout)
+        startup_size = struct.unpack("!I", stream.read(4))[0]
+        startup = stream.read(startup_size - 4)
+        assert startup.startswith(struct.pack("!I", 196608))
+        assert b"user\0service\0" in startup
+        connection.sendall(
+            _pg_message(b"R", struct.pack("!I", 0))
+            + _pg_message(b"S", b"server_version\x0016.0\x00")
+            + _pg_message(b"S", b"client_encoding\0UTF8\0")
+            + _pg_message(b"S", b"standard_conforming_strings\0on\0")
+            + _pg_message(b"Z", b"I")
+        )
+        queries = []
+        status, role = b"I", "service"
+        while kind := stream.read(1):
+            size = struct.unpack("!I", stream.read(4))[0]
+            payload = stream.read(size - 4)
+            if kind == b"X":
+                break
+            assert kind == b"Q"
+            sql = payload.rstrip(b"\0").decode()
+            queries.append(sql)
+            if sql == stalled_sql:
+                # An independent peer deadline bounds a broken client timer.
+                assert stream.read(1) == b""
+                return queries
+
+            normalized = sql.strip().lower()
+            if normalized.startswith("begin"):
+                status, reply = b"T", _pg_message(b"C", b"BEGIN\0")
+            elif normalized == "rollback":
+                status, reply = b"I", _pg_message(b"C", b"ROLLBACK\0")
+            elif normalized.startswith("set "):
+                if sql.startswith('SET LOCAL ROLE "'):
+                    role = sql.removeprefix('SET LOCAL ROLE "').removesuffix('"')
+                reply = _pg_message(b"C", b"SET\0")
+            elif "typname = 'hstore'" in normalized:
+                reply = _pg_rows(("oid", 26, None), ("typarray", 26, None))
+            else:
+                fields = {
+                    "select pg_catalog.version()": (("version", 25, "PostgreSQL 16.0"),),
+                    "select current_schema()": (("current_schema", 25, "public"),),
+                    "show transaction isolation level": (("transaction_isolation", 25, "read committed"),),
+                    "show standard_conforming_strings": (("standard_conforming_strings", 25, "on"),),
+                    VERIFY_SQL.lower(): (("current_user", 25, role), ("session_user", 25, "service")),
+                    "select 42 as n": (("n", 23, "42"),),
+                }[normalized]
+                reply = _pg_rows(*fields)
+            connection.sendall(reply + _pg_message(b"Z", status))
+        assert stream.read(1) == b""
+        return queries
+
+
+def test_postgresql_real_psycopg2_read_timeout_closes_socket_and_recovers(monkeypatch):
+    peer_timeout = 0.75
+    stalled_sql = "SELECT 41 AS n"
+    with socket.create_server(("127.0.0.1", 0)) as listener, ThreadPoolExecutor(max_workers=1) as worker:
+        listener.settimeout(peer_timeout)
+        connector = PostgreSQLConnector(
+            {"host": "127.0.0.1", "port": listener.getsockname()[1], "username": "service", "sslmode": "disable"}
+        )
+        connector._connect_args["gssencmode"] = "disable"
+        # Keep the production socket deadline and libpq path with a subsecond lease.
+        monkeypatch.setattr(connector.config, "read_timeout_seconds", 0.2)
+        create_engine = connector._create_engine
+        engines, connections, disposed = [], [], []
+
+        def track_engine(*args, **kwargs):
+            engine = create_engine(*args, **kwargs)
+            assert isinstance(engine.pool, NullPool)
+            engines.append(engine)
+            event.listen(engine, "close", lambda connection, record: connections.append(connection))
+            event.listen(engine, "engine_disposed", disposed.append)
+            return engine
+
+        monkeypatch.setattr(connector, "_create_engine", track_engine)
+        try:
+            first_peer = worker.submit(_serve_postgresql_connection, listener, peer_timeout, stalled_sql)
+            started = monotonic()
+            failed = connector.execute_query(stalled_sql, impersonation=DbImpersonation("role", "reader"))
+            assert monotonic() - started < peer_timeout
+            assert not failed.success
+            assert "Database socket operation timed out" in failed.error
+            first_queries = first_peer.result(timeout=peer_timeout)
+            assert first_queries.count(stalled_sql) == 1
+            assert first_queries[-1] == stalled_sql
+            assert 'SET LOCAL ROLE "reader"' in first_queries
+            assert len(engines) == len(connections) == 1
+            assert connections[0].closed
+            assert disposed == engines
+
+            second_peer = worker.submit(_serve_postgresql_connection, listener, peer_timeout, stalled_sql)
+            recovered = connector.execute_query(
+                "SELECT 42 AS n", "list", impersonation=DbImpersonation("role", "other")
+            )
+            assert recovered.success, recovered.error
+            assert recovered.sql_return == [{"n": 42}]
+            second_queries = second_peer.result(timeout=peer_timeout)
+            assert second_queries[-2:] == ["SELECT 42 AS n", "ROLLBACK"]
+            assert 'SET LOCAL ROLE "other"' in second_queries
+            assert stalled_sql not in second_queries
+            assert len(engines) == len(connections) == 2
+            assert all(connection.closed for connection in connections)
+            assert disposed == engines
+        finally:
+            connector.close()

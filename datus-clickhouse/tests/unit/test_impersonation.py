@@ -1,5 +1,10 @@
+import runpy
+import ssl
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Barrier, Event
+from time import monotonic
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -210,3 +215,115 @@ def test_clickhouse_http_timeout_closes_session_without_replay(http_boundary, co
     behavior.clear()
     assert connector.execute_query("SELECT 1", impersonation=identity).success
     assert len(set(closed)) == 2
+
+
+def test_clickhouse_rejects_custom_connection_parameters_before_engine_creation(connector_factory, monkeypatch):
+    connector = connector_factory()
+    connection_parameters = Mock(return_value={})
+    connector.configure_connection(
+        connect_args=connector._connect_args,
+        connection_parameters=connection_parameters,
+    )
+    create_engine = Mock(side_effect=AssertionError("Engine created with custom connection parameters"))
+    monkeypatch.setattr(connector, "_create_engine", create_engine)
+
+    result = connector.execute_query("SELECT 1", impersonation=DbImpersonation("role", "reader"))
+
+    assert not result.success
+    assert "ClickHouse impersonation does not support custom connection_parameters" in result.error
+    create_engine.assert_not_called()
+    connection_parameters.assert_not_called()
+
+
+@pytest.mark.parametrize("protocol", ["http", "https"])
+def test_clickhouse_real_http_read_timeout_closes_socket_and_recovers(
+    protocol, connector_factory, tmp_path, monkeypatch
+):
+    stalled_sql = "SELECT 41 AS id"
+    peer_timeout = 0.75
+    requests = []
+    stalled_socket_closed = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = peer_timeout
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            params = parse_qs(urlsplit(self.path).query)
+            sql = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            requests.append((self.client_address, sql, params["role"], params["readonly"]))
+            if sql == stalled_sql:
+                # Leave the response headers pending. A lost client deadline
+                # would hit the peer's independent socket timeout instead.
+                if self.connection.recv(1) == b"":
+                    stalled_socket_closed.set()
+                self.close_connection = True
+                return
+            body = {
+                "select version()": b"version\nString\n25.8.1\n",
+                "select currentDatabase()": b"database\nString\nsales\n",
+                "SELECT 42 AS id": b"id\nUInt64\n42\n",
+            }[sql]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as peer, ThreadPoolExecutor(max_workers=1) as worker:
+        peer.timeout = peer_timeout
+        tls = {}
+        if protocol == "https":
+            generator = Path(__file__).resolve().parents[3] / "ci/integration/generate_tls.py"
+            runpy.run_path(str(generator))["generate"](tmp_path)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(tmp_path / "server.crt", tmp_path / "server.key")
+            peer.socket = context.wrap_socket(peer.socket, server_side=True)
+            tls = {"ca_cert": str(tmp_path / "ca.crt"), "verify": True}
+
+        monkeypatch.setenv("no_proxy", "localhost")
+        connector = connector_factory(host="localhost", port=peer.server_port, protocol=protocol, **tls)
+        # The public config uses whole seconds. Shorten only the real driver's
+        # timeout so the unit test can distinguish it from the peer safety bound.
+        connector._connect_args["timeout"] = 0.15
+        create_engine = connector._create_engine
+        engines, disposed = [], []
+
+        def track_engine(*args, **kwargs):
+            engine = create_engine(*args, **kwargs)
+            assert isinstance(engine.pool, NullPool)
+            engines.append(engine)
+            event.listen(engine, "engine_disposed", disposed.append)
+            return engine
+
+        monkeypatch.setattr(connector, "_create_engine", track_engine)
+        first_peer = worker.submit(peer.handle_request)
+        started = monotonic()
+        failed = connector.execute_query(stalled_sql, impersonation=DbImpersonation("role", "reader"))
+        assert monotonic() - started < peer_timeout
+        assert not failed.success
+        assert "read timed out" in failed.error.lower()
+        assert stalled_socket_closed.wait(peer_timeout)
+        first_peer.result(timeout=peer_timeout)
+        assert len(engines) == 1
+        assert disposed == engines
+
+        second_peer = worker.submit(peer.handle_request)
+        recovered = connector.execute_query("SELECT 42 AS id", "list", impersonation=DbImpersonation("role", "other"))
+        assert recovered.success, recovered.error
+        assert recovered.sql_return == [{"id": 42}]
+        second_peer.result(timeout=peer_timeout)
+        assert len(engines) == 2
+        assert disposed == engines
+
+    assert [(sql, role, readonly) for _, sql, role, readonly in requests] == [
+        ("select version()", ["reader"], ["2"]),
+        ("select currentDatabase()", ["reader"], ["2"]),
+        (stalled_sql, ["reader"], ["2"]),
+        ("select version()", ["other"], ["2"]),
+        ("select currentDatabase()", ["other"], ["2"]),
+        ("SELECT 42 AS id", ["other"], ["2"]),
+    ]
+    assert {address for address, *_ in requests[:3]}.isdisjoint(address for address, *_ in requests[3:])
