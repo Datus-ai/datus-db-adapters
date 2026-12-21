@@ -276,3 +276,25 @@ class TestArrowAndFrameHelpers:
         ]
 
         connector.close()
+
+
+@pytest.mark.parametrize(
+    ("method", "argument"), [("execute_query", "SELECT 1"), ("execute", {"sql_query": "SELECT 1"})]
+)
+def test_impersonation_is_rejected_before_using_the_standalone_driver(clickzetta_test_config, method, argument):
+    from datus_db_core import DbImpersonation, impersonation_scope
+
+    with patch("datus_clickzetta.connector.Session") as driver:
+        connector = ClickZettaConnector(**clickzetta_test_config)
+        try:
+            identity = DbImpersonation("user", "alice")
+            with pytest.raises(DatusDbException, match="clickzetta does not support impersonation"):
+                getattr(connector, method)(argument, impersonation=identity)
+            with (
+                impersonation_scope(identity),
+                pytest.raises(DatusDbException, match="clickzetta does not support impersonation"),
+            ):
+                getattr(connector, method)(argument)
+            driver.builder.configs.assert_not_called()
+        finally:
+            connector.close()

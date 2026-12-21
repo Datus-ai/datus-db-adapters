@@ -7,9 +7,13 @@ from typing import Any, Dict, Optional
 
 import sqlglot
 from sqlglot import expressions
+from sqlglot.dialects.starrocks import StarRocks
+from sqlglot.dialects.trino import Trino
 from sqlglot.expressions import Table
+from sqlglot.tokens import TokenType
 
 from datus_db_core.constants import SQLType
+from datus_db_core.exceptions import DatusDbException, ErrorCode
 from datus_db_core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -321,6 +325,72 @@ def is_single_statement(sql: str, dialect: str = "") -> bool:
     if not tokens:
         return False
     return all(token.token_type != sqlglot.tokens.TokenType.SEMICOLON for token in tokens)
+
+
+class _TrinoReadTokenizer(Trino.Tokenizer):
+    # Keep the individual EXPLAIN/SHOW tokens and recognize backticks for boundary checks.
+    COMMANDS = set()
+    IDENTIFIERS = ['"', "`"]
+
+
+class _StarRocksReadTokenizer(StarRocks.Tokenizer):
+    COMMANDS = set()
+    COMMENTS = [*StarRocks.Tokenizer.COMMENTS, "#"]
+
+
+def validate_impersonation_sql(sql: str, dialect: str) -> None:
+    """Require one read-only statement, validating nested query bodies too."""
+    error = DatusDbException(
+        ErrorCode.DB_EXECUTION_ERROR, message="Impersonation requires a single read-only SQL statement"
+    )
+    parser_dialect, tokenizer = (
+        (Trino, _TrinoReadTokenizer) if dialect == "trino" else (StarRocks, _StarRocksReadTokenizer)
+    )
+    try:
+        tokens = tokenizer(dialect=parser_dialect()).tokenize(sql)
+        if dialect == "starrocks" and any(
+            comment.startswith(("!", "M!")) for token in tokens for comment in token.comments
+        ):
+            raise error
+        if tokens and tokens[-1].token_type == TokenType.SEMICOLON:
+            tokens.pop()
+        if not tokens or any(token.token_type == TokenType.SEMICOLON for token in tokens):
+            raise error
+        first = tokens[0].text.upper()
+        if first in {"SHOW", "DESCRIBE", "DESC"} and len(tokens) > 1:
+            return
+        if first == "EXPLAIN":
+            tokens = _explain_query_tokens(tokens)
+        if not tokens or tokens[0].token_type not in (TokenType.SELECT, TokenType.WITH):
+            raise error
+        (query,) = parser_dialect().parser().parse(tokens, sql)
+        if not isinstance(query, (expressions.Select, expressions.SetOperation)):
+            raise error
+        if (
+            query.find(
+                expressions.DDL,
+                expressions.DML,
+                expressions.Command,
+                expressions.Into,
+                expressions.Lock,
+            )
+            is not None
+        ):
+            raise error
+    except (sqlglot.errors.SqlglotError, ValueError) as exc:
+        raise error from exc
+
+
+def _explain_query_tokens(tokens):
+    index = 1
+    while index < len(tokens) and tokens[index].text.upper() in {"ANALYZE", "VERBOSE", "LOGICAL", "COSTS"}:
+        index += 1
+    if index < len(tokens) and tokens[index].token_type == TokenType.L_PAREN:
+        # Trino EXPLAIN options (TYPE/FORMAT) precede the statement.
+        index = next(
+            (i + 1 for i in range(index + 1, len(tokens)) if tokens[i].token_type == TokenType.R_PAREN), len(tokens)
+        )
+    return tokens[index:]
 
 
 _METADATA_RE: re.Pattern = re.compile(

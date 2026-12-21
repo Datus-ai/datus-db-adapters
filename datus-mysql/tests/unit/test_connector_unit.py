@@ -484,3 +484,19 @@ def test_filtered_ddl_missing_table_stays_empty():
     sql = connector._execute_pandas.call_args.args[0]
     assert "AND TABLE_NAME IN ('missing')" in sql
     assert connector._execute_pandas.call_count == 1
+
+
+def test_impersonation_rejected_by_mysql_before_connecting():
+    from types import SimpleNamespace
+
+    connector = MySQLConnector({"username": "service"})
+    try:
+        with patch("pymysql.connect") as driver, patch.object(connector, "_ensure_engine") as engine:
+            with pytest.raises(DatusDbException, match="mysql does not support impersonation"):
+                connector.execute_query("SELECT 1", impersonation=SimpleNamespace(mode="user", target="alice"))
+            with pytest.raises(DatusDbException, match="mysql does not support impersonation"):
+                connector.execute({"sql_query": "SELECT 1"}, impersonation=SimpleNamespace(mode="user", target="alice"))
+            engine.assert_not_called()
+            driver.assert_not_called()
+    finally:
+        connector.close()

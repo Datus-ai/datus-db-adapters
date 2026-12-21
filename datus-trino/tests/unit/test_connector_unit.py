@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import create_engine
 
-from datus_db_core import CatalogSupportMixin
+from datus_db_core import CatalogSupportMixin, DbImpersonation, impersonation_scope
 from datus_trino import TrinoConfig, TrinoConnector
 
 # ==================== Initialization Tests ====================
@@ -533,3 +533,49 @@ def test_quote_identifier():
 def test_quote_identifier_with_special_chars():
     """Test _quote_identifier escapes double quotes."""
     assert TrinoConnector.quote_identifier(MagicMock(), 'my"table') == '"my""table"'
+
+
+def test_impersonation_invalid_trino_target_never_reaches_driver():
+    from types import SimpleNamespace
+
+    from datus_db_core import DatusDbException
+
+    connector = TrinoConnector({"username": "service"})
+    try:
+        with patch("trino.dbapi.connect") as driver, patch.object(connector, "_ensure_engine") as engine:
+            with pytest.raises(DatusDbException, match="impersonation target"):
+                connector.execute_query("SELECT 1", impersonation=SimpleNamespace(mode="user", target="alice\r\n"))
+            engine.assert_not_called()
+            driver.assert_not_called()
+    finally:
+        connector.close()
+
+
+def test_impersonation_trino_blocks_user_sql_before_connecting():
+    from types import SimpleNamespace
+
+    from datus_db_core import DatusDbException
+
+    connector = TrinoConnector({"username": "service"})
+    try:
+        with patch("trino.dbapi.connect") as driver, patch.object(connector, "_ensure_engine") as engine:
+            with pytest.raises(DatusDbException, match="read-only"):
+                connector.execute_query(
+                    "SELECT 1; SET ROLE admin", impersonation=SimpleNamespace(mode="user", target="alice")
+                )
+            engine.assert_not_called()
+            driver.assert_not_called()
+    finally:
+        connector.close()
+
+
+def test_impersonated_trino_catalog_omits_unsupported_materialized_view_inspection():
+    connector = TrinoConnector(TrinoConfig(host="localhost", username="datus_svc"))
+    try:
+        with (
+            impersonation_scope(DbImpersonation("user", "alice@corp.test")),
+            patch.object(connector, "_inspector", side_effect=AssertionError("shared inspector checked out")),
+        ):
+            assert connector.get_materialized_views("hive", "", "phase1") == []
+    finally:
+        connector.close()
