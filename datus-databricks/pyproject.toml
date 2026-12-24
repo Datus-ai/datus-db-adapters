@@ -18,7 +18,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "datus-db-core>=0.1.13",
+    "datus-db-core>=0.1.14",
     "datus-sqlalchemy>=0.1.16",
     # Earlier SDKs look up CLI tokens by host and drop the selected profile name.
     "databricks-sdk>=0.94",
