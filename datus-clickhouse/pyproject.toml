@@ -19,7 +19,7 @@ classifiers = [
 
 dependencies = [
     "datus-db-core>=0.1.14",
-    "datus-sqlalchemy>=0.1.16",
+    "datus-sqlalchemy>=0.1.17",
     "clickhouse-sqlalchemy>=0.3.2",
 ]
 
