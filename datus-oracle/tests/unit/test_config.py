@@ -58,6 +58,27 @@ def test_config_database_alias_does_not_override_service_name():
     assert config.service_name == "FREEPDB1"
 
 
+def test_config_schema_accepts_the_database_alias():
+    from jsonschema import Draft202012Validator
+
+    from datus_db_core.registry import AdapterMetadata
+
+    schema = AdapterMetadata("oracle", OracleConfig, config_class=OracleConfig).get_config_schema()
+    validator = Draft202012Validator(schema)
+    for config in (
+        {"host": "h", "port": 1521, "username": "u", "password": "p", "schema": "S", "database": "FREEPDB1"},
+        {"username": "u", "service_name": "FREEPDB1"},
+    ):
+        assert not list(validator.iter_errors(config)), config
+        assert OracleConfig.model_validate(config).service_name == "FREEPDB1"
+    assert list(validator.iter_errors({"username": "u", "database": "D", "unknown": 1}))
+
+
+def test_config_database_alias_is_not_serialized():
+    config = OracleConfig(username="u", database="FREEPDB1")
+    assert "database" not in config.model_dump()
+
+
 def test_config_with_sid():
     config = OracleConfig(username="u", sid="XE")
     assert config.sid == "XE"
