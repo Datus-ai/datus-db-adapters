@@ -33,7 +33,7 @@ def matches(resource):
     for arg in args:
         if arg.startswith("Name=tag:"):
             key, value = arg.removeprefix("Name=tag:").split(",Values=")
-            if resource["tags"].get(key) != value:
+            if resource["tags"].get(key) not in value.split(","):
                 return False
     return True
 
@@ -71,11 +71,15 @@ if kind == "aws":
         ids = args[args.index("--instance-ids") + 1:]
         state["instances"] = [r for r in state["instances"] if r["id"] not in ids]
     elif op == "delete-launch-template":
+        if os.environ.get("SPOT_STUB_TEMPLATE_DELETE_DENIED"):
+            sys.exit("UnauthorizedOperation: DeleteLaunchTemplate")
         state["templates"] = [r for r in state["templates"] if r["id"] != flag("--launch-template-id")]
     elif op != "get-console-output":
         raise AssertionError(args)
 else:
     url = next(a for a in args if a.startswith("https://"))
+    repo_url = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}"
+    assert url == repo_url or url.startswith(repo_url + "/")
     method = flag("-X") if "-X" in args else "GET"
     if "generate-jitconfig" in url:
         body = json.loads(flag("-d"))
@@ -200,6 +204,22 @@ def test_launch_defaults_and_ownership(fake_cloud):
     ]
 
 
+def test_retried_stop_cleans_all_resources_leaked_by_previous_attempt(fake_cloud):
+    path, env = fake_cloud
+    first = {**env, "GITHUB_RUN_ATTEMPT": "1", "SPOT_STUB_TEMPLATE_DELETE_DENIED": "1"}
+    assert invoke(first, "start").returncode == 0
+    result = invoke({**first, "SPOT_STUB_LOOKUP_DENIED": "1", "SPOT_STUB_DELETE_DENIED": "1"}, "stop")
+    assert result.returncode != 0
+    assert "cleanup failed" in result.stderr
+    state = json.loads(path.read_text())
+    assert len(state["instances"]) == len(state["templates"]) == len(state["runners"]) == 1
+
+    result = invoke({**env, "GITHUB_RUN_ATTEMPT": "2"}, "stop")
+    assert result.returncode == 0, result.stderr
+    state = json.loads(path.read_text())
+    assert not state["instances"] and not state["templates"] and not state["runners"]
+
+
 def test_stop_without_outputs_is_repeatable_and_scoped_to_repo_run_group_and_attempt(fake_cloud):
     path, env = fake_cloud
     assert invoke(env, "start").returncode == 0
@@ -207,14 +227,13 @@ def test_stop_without_outputs_is_repeatable_and_scoped_to_repo_run_group_and_att
     state = json.loads(path.read_text())
     owned = state["instances"][0]["tags"]
     state["templates"].append({"id": "left-behind", "tags": owned})
-    other_labels = ["adapter-spot-123-2-other", "adapter-spot-123-1-integration"]
+    other_labels = ["adapter-spot-123-1-other", "adapter-spot-123-3-integration", "adapter-spot-456-2-integration"]
     for label in other_labels:
         state["runners"].append({"id": label, "labels": [{"name": label}]})
     others = [
         {"id": value, "tags": {**owned, key: value}}
         for key, value in [
-            ("adapter-ci:group", other_labels[0]),
-            ("adapter-ci:group", other_labels[1]),
+            *(("adapter-ci:group", label) for label in other_labels),
             ("dosi-ci:run", "other-run"),
             ("dosi-ci:source-repo", "other-repo"),
         ]

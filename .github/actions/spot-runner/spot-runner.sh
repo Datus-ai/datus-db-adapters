@@ -10,10 +10,6 @@ die() { echo "::error::$*" >&2; exit 1; }
 [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]] || die "invalid run identity"
 LABEL="adapter-spot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${SPOT_NAME}"
 RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-# Keep Dosi's source tag for shared infrastructure; never impersonate Dosi.
-OWNERSHIP_FILTERS=("Name=tag:dosi-ci:source-repo,Values=$GITHUB_REPOSITORY"
-                   "Name=tag:dosi-ci:run,Values=$RUN_URL"
-                   "Name=tag:adapter-ci:group,Values=$LABEL")
 
 api() { # api METHOD PATH [JSON]
   curl -sS --fail-with-body --retry 3 -X "$1" \
@@ -230,11 +226,22 @@ cleanup_failed_start() {
 }
 
 stop() {
-  # Discover exact ownership even when a cancelled start published no IDs.
+  # Re-running failed jobs increments the attempt even when start is not re-run.
+  # Discover this group's exact labels through the current attempt, even without start outputs.
+  local labels group_values
+  labels="$(jq -nc --arg run "$GITHUB_RUN_ID" --arg group "$SPOT_NAME" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+    '[range(1; $attempt + 1) | "adapter-spot-\($run)-\(.)-\($group)"]')"
+  group_values="$(jq -r 'join(",")' <<<"$labels")"
+  local STOP_OWNERSHIP_FILTERS=(
+    "Name=tag:dosi-ci:source-repo,Values=$GITHUB_REPOSITORY"
+    "Name=tag:dosi-ci:run,Values=$RUN_URL"
+    "Name=tag:adapter-ci:group,Values=$group_values"
+  )
+
   # A failed lookup must not prevent cleanup of the other resource types.
   local live left id page=1 response count failures=0
   if ! live="$(aws ec2 describe-instances --output text \
-    --filters "${OWNERSHIP_FILTERS[@]}" \
+    --filters "${STOP_OWNERSHIP_FILTERS[@]}" \
     Name=instance-state-name,Values=pending,running,stopping,stopped \
     --query 'Reservations[].Instances[].InstanceId')"; then
     failures=1
@@ -243,7 +250,7 @@ stop() {
     aws ec2 terminate-instances --instance-ids $live >/dev/null || failures=1
   fi
   if left="$(aws ec2 describe-launch-templates --output text \
-    --filters "${OWNERSHIP_FILTERS[@]}" --query 'LaunchTemplates[].LaunchTemplateId')"; then
+    --filters "${STOP_OWNERSHIP_FILTERS[@]}" --query 'LaunchTemplates[].LaunchTemplateId')"; then
     for id in $left; do
       [[ "$id" == None ]] && continue
       aws ec2 delete-launch-template --launch-template-id "$id" >/dev/null || failures=1
@@ -257,7 +264,7 @@ stop() {
     response="$(api GET "/actions/runners?per_page=100&page=$page")"
     while read -r id; do
       [[ -z "$id" ]] || ids+=("$id")
-    done < <(jq -r --arg label "$LABEL" '.runners[] | select(any(.labels[]; .name == $label)) | .id' <<<"$response")
+    done < <(jq -r --argjson labels "$labels" '.runners[] | select(any(.labels[].name; IN($labels[]))) | .id' <<<"$response")
     count="$(jq '.runners | length' <<<"$response")"
     (( count < 100 )) && break
     page=$((page + 1))
