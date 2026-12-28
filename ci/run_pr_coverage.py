@@ -88,10 +88,16 @@ def run_tests() -> tuple[str, dict[str, int]]:
             log(f"skipping {package}: no importable module or test path")
             continue
 
+        # Match run-unit-tests.sh: keep _mongosql outside the checkout and rebuild for its own tests.
+        install_args = ["--no-editable-package", "datus-mongodb"]
+        if package == "datus-mongodb":
+            install_args.extend(["--reinstall-package", package])
+
         cmd = [
             "uv",
             "run",
             "--all-packages",
+            *install_args,
             "--with",
             "pytest",
             "--with",
