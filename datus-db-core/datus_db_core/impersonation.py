@@ -18,7 +18,7 @@ class DbImpersonation:
 
 
 _active_impersonation = ContextVar[DbImpersonation | None]("db_impersonation", default=None)
-_STARROCKS_USER = re.compile(r"[A-Za-z0-9_]+")
+_STARROCKS_USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.]*")
 _STARROCKS_HOST = re.compile(r"[A-Za-z0-9_.:%-]+")
 _TRINO_USER = re.compile(r"[!-~]+")
 _CLICKHOUSE_ROLE_FORBIDDEN = frozenset("*,`'\";\\?&=")
