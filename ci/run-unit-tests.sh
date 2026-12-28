@@ -191,10 +191,17 @@ for spec in "${PACKAGE_SPECS[@]}"; do
     continue
   fi
 
+  # Keep _mongosql in site-packages so git clean cannot remove it. Rebuild
+  # for MongoDB's own tests to pick up source-only changes.
+  install_args=(--no-editable-package datus-mongodb)
+  if [ "$package" = "datus-mongodb" ]; then
+    install_args+=(--reinstall-package "$package")
+  fi
+
   # --strict-markers turns an undeclared marker into an error instead of a
   # warning, so a typo cannot silently deselect a test. Coverage is deliberately
   # not measured here: ci/run_pr_coverage.py does that once, for the whole
   # workspace, and reports it on the pull request.
-  uv run --all-packages --with pytest --with pandas --with pyarrow \
+  uv run --all-packages "${install_args[@]}" --with pytest --with pandas --with pyarrow \
     pytest "$test_path" -m "not integration" --strict-markers --tb=short --verbose
 done
