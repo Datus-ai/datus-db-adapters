@@ -47,6 +47,8 @@ _GLOBAL_ALL_SMOKE_PATHS = frozenset(
 )
 _GLOBAL_COMPOSE_INTEGRATION_PATHS = frozenset(
     {
+        ".github/actions/spot-runner/action.yml",
+        ".github/actions/spot-runner/spot-runner.sh",
         "ci/integration/readiness/_common.py",
         "ci/run-integration-tests.sh",
     }
@@ -111,6 +113,14 @@ class ImpactSelection:
 
     def add_reason(self, target: str, reason: str) -> None:
         self.reasons[target].add(reason)
+
+    def add_target(self, target: IntegrationTarget) -> None:
+        if target.kind == "compose":
+            self.compose_targets.add(target.name)
+        elif target.kind == "cloud":
+            self.cloud_targets.add(target.name)
+        else:
+            raise ValueError(f"Unknown integration target kind {target.kind!r} for {target.name}")
 
     def as_json(self) -> dict[str, object]:
         return {
@@ -418,12 +428,7 @@ def select_impacts(
         selected_globally = bool(global_all_reasons) or (target.kind == "compose" and bool(global_compose_reasons))
         selected_by_manifest = target.name in manifest_targets
         if selected_globally or selected_by_manifest or target.package in integration_packages:
-            if target.kind == "compose":
-                selection.compose_targets.add(target.name)
-            elif target.kind == "cloud":
-                selection.cloud_targets.add(target.name)
-            else:
-                raise ValueError(f"Unknown integration target kind {target.kind!r} for {target.name}")
+            selection.add_target(target)
             if selected_by_manifest:
                 selection.add_reason(target.package, _INTEGRATION_TARGETS_PATH)
             for reason in global_all_reasons:
@@ -445,13 +450,24 @@ def select_all(repo_root: Path) -> ImpactSelection:
     for target in targets.values():
         if not target.enabled:
             continue
-        if target.kind == "compose":
-            selection.compose_targets.add(target.name)
-        elif target.kind == "cloud":
-            selection.cloud_targets.add(target.name)
-        else:
-            raise ValueError(f"Unknown integration target kind {target.kind!r} for {target.name}")
+        selection.add_target(target)
         selection.add_reason(target.package, "manual full selection")
+    return selection
+
+
+def select_targets(repo_root: Path, csv: str) -> ImpactSelection:
+    targets = load_integration_targets(repo_root / _INTEGRATION_TARGETS_PATH)
+    selection = ImpactSelection()
+    for name in map(str.strip, csv.split(",")):
+        if not name:
+            raise ValueError("Empty integration target in --targets")
+        target = targets.get(name)
+        if target is None:
+            raise ValueError(f"Unknown integration target: {name!r}")
+        if not target.enabled:
+            raise ValueError(f"Disabled integration target: {name!r}")
+        selection.add_target(target)
+        selection.add_reason(target.package, "manual target selection")
     return selection
 
 
@@ -506,6 +522,7 @@ def build_parser() -> argparse.ArgumentParser:
     change_source = parser.add_mutually_exclusive_group(required=True)
     change_source.add_argument("--base", help="Git ref used as the change-selection base")
     change_source.add_argument("--all", action="store_true", help="Select every configured target")
+    change_source.add_argument("--targets", metavar="CSV", help="Select comma-separated enabled integration targets")
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root to inspect")
     parser.add_argument(
         "--suite",
@@ -560,6 +577,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.all:
             selection = select_all(repo_root)
+        elif args.targets is not None:
+            selection = select_targets(repo_root, args.targets)
         else:
             paths, merge_base = changed_files(repo_root, args.base)
             selection = select_impacts(

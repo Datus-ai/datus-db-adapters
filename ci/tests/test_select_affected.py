@@ -1,3 +1,4 @@
+import json
 import subprocess
 import tomllib
 from pathlib import Path
@@ -10,6 +11,7 @@ from ci.select_affected import (
     load_integration_targets,
     load_packages_without_live_targets,
     load_workspace_packages,
+    main,
     package_pyproject_runtime_changed,
     requirement_name,
     reverse_dependency_closure,
@@ -134,6 +136,8 @@ def test_unregistered_adapter_definition_fails_closed() -> None:
 @pytest.mark.parametrize(
     "path",
     [
+        ".github/actions/spot-runner/action.yml",
+        ".github/actions/spot-runner/spot-runner.sh",
         "ci/run-integration-tests.sh",
         "ci/integration/readiness/_common.py",
     ],
@@ -376,6 +380,29 @@ def test_manual_full_selection_includes_every_target() -> None:
     assert selection.compose_targets == COMPOSE_TARGETS
     assert selection.cloud_targets == {"bigquery"}
     assert selection.unit_packages == set(load_workspace_packages(REPO_ROOT))
+
+
+def test_manual_targets_split_kinds_and_deduplicate_in_stable_order(capsys) -> None:
+    assert main(["--targets", "postgresql, oracle, bigquery,postgresql,bigquery", "--format", "json"]) == 0
+    selection = json.loads(capsys.readouterr().out)
+    assert selection["compose_targets"] == ["oracle", "postgresql"]
+    assert selection["cloud_targets"] == ["bigquery"]
+
+
+@pytest.mark.parametrize(
+    ("targets", "error"),
+    [
+        ("mysql,typo", "Unknown integration target: 'typo'"),
+        ("oracle,hana", "Disabled integration target: 'hana'"),
+        ("dws", "Disabled integration target: 'dws'"),
+        ("postgresql,,oracle", "Empty integration target"),
+    ],
+)
+def test_manual_targets_reject_entire_invalid_selection(targets, error, capsys) -> None:
+    assert main(["--targets", targets, "--format", "json"]) == 1
+    captured = capsys.readouterr()
+    assert error in captured.err
+    assert captured.out == ""
 
 
 def test_package_version_only_change_is_not_runtime_relevant() -> None:

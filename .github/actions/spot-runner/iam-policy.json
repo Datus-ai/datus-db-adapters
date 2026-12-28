@@ -1,0 +1,55 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "LaunchAdapterRunners",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:us-east-1:569440298476:instance/*",
+        "arn:aws:ec2:us-east-1:569440298476:volume/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/dosi-ci:source-repo": "Datus-ai/datus-db-adapters"
+        }
+      }
+    },
+    {
+      "Sid": "CreateAdapterLaunchTemplates",
+      "Effect": "Allow",
+      "Action": "ec2:CreateLaunchTemplate",
+      "Resource": "arn:aws:ec2:us-east-1:569440298476:launch-template/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/dosi-ci:source-repo": "Datus-ai/datus-db-adapters"
+        }
+      }
+    },
+    {
+      "Sid": "ManageAdapterRunners",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:TerminateInstances",
+        "ec2:GetConsoleOutput"
+      ],
+      "Resource": "arn:aws:ec2:us-east-1:569440298476:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/dosi-ci:source-repo": "Datus-ai/datus-db-adapters"
+        }
+      }
+    },
+    {
+      "Sid": "DeleteAdapterLaunchTemplates",
+      "Effect": "Allow",
+      "Action": "ec2:DeleteLaunchTemplate",
+      "Resource": "arn:aws:ec2:us-east-1:569440298476:launch-template/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/dosi-ci:source-repo": "Datus-ai/datus-db-adapters"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,96 @@
+name: Adapter Spot runner
+description: >-
+  Start or stop adapter-owned single-use EC2 spot runners booted from the newest dosi-ci
+  image maintained by Dosi. Repository-scoped AWS credentials must already be in the environment
+  (aws-actions/configure-aws-credentials).
+
+inputs:
+  mode:
+    description: "`start` or `stop`."
+    required: true
+  github-token:
+    description: >-
+      Token with Administration read/write on this repository, to create and
+      remove the runner registration. GITHUB_TOKEN cannot.
+    required: true
+  name:
+    description: >-
+      Group name shared by start and stop within one run attempt.
+    required: true
+  count:
+    description: >-
+      How many runners to start, all with the same label. A matrix job on
+      that label needs one per entry: a single-use runner takes one job.
+    default: "1"
+  instance-types:
+    description: >-
+      Space-separated. Spot takes the pool, over every type and zone, least
+      likely to be reclaimed; on demand takes them in this order.
+    default: m7i.2xlarge m6i.2xlarge m7a.2xlarge m6a.2xlarge m5.2xlarge m5a.2xlarge
+  volume-size:
+    description: Encrypted gp3 root volume in GB, deleted on termination.
+    default: "100"
+  market:
+    description: >-
+      `spot`, or `on-demand` for a machine that must not be reclaimed, such
+      as a retry of a job whose spot machine was.
+    default: spot
+  on-demand-fallback:
+    description: Retry on demand when no spot capacity is found.
+    default: "true"
+  max-lifetime-minutes:
+    description: The instance powers itself off (and terminates) after this, whatever happened.
+    default: "120"
+  startup-timeout-seconds:
+    description: How long to wait for the runner to come online.
+    default: "300"
+  image-prefix:
+    description: Name prefix of the runner AMI.
+    default: dosi-ci-ubuntu24-x64-
+  security-group:
+    description: >-
+      Name of the security group; its VPC's public subnets are used. It needs
+      no inbound rule, since the runner only connects out.
+    default: dosi-ci-runner
+  instance-ids:
+    description: "`stop`: space-separated, from start steps' outputs."
+    default: ""
+  runner-ids:
+    description: "`stop`: space-separated, from start steps' outputs."
+    default: ""
+
+outputs:
+  label:
+    description: The runners' only label — use it as `runs-on`.
+    value: ${{ steps.run.outputs.label }}
+  instance-ids:
+    description: Space-separated instance IDs for this group.
+    value: ${{ steps.run.outputs.instance-ids }}
+  runner-ids:
+    description: Space-separated runner IDs for this group.
+    value: ${{ steps.run.outputs.runner-ids }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      # No RUNNER_* names: a step cannot override the runner's own variables,
+      # so RUNNER_NAME here would still hold the name of the runner this
+      # step runs on.
+      env:
+        SPOT_MODE: ${{ inputs.mode }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        SPOT_NAME: ${{ inputs.name }}
+        SPOT_COUNT: ${{ inputs.count }}
+        INSTANCE_TYPES: ${{ inputs.instance-types }}
+        VOLUME_SIZE: ${{ inputs.volume-size }}
+        SPOT_MARKET: ${{ inputs.market }}
+        ON_DEMAND_FALLBACK: ${{ inputs.on-demand-fallback }}
+        MAX_LIFETIME_MINUTES: ${{ inputs.max-lifetime-minutes }}
+        STARTUP_TIMEOUT_SECONDS: ${{ inputs.startup-timeout-seconds }}
+        IMAGE_PREFIX: ${{ inputs.image-prefix }}
+        SECURITY_GROUP: ${{ inputs.security-group }}
+        SPOT_INSTANCE_IDS: ${{ inputs.instance-ids }}
+        SPOT_RUNNER_IDS: ${{ inputs.runner-ids }}
+      run: '"$GITHUB_ACTION_PATH/spot-runner.sh" "$SPOT_MODE"'

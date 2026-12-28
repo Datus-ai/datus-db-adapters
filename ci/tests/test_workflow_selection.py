@@ -1,12 +1,21 @@
+import json
+import os
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "test.yml"
 PUBLISH_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "publish-package-release.yml"
+
+
+@pytest.fixture
+def workflow():
+    return yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
 
 def test_publish_workflow_offers_every_workspace_package() -> None:
@@ -91,22 +100,190 @@ def test_aggregate_gate_requires_selected_jobs_to_succeed() -> None:
     assert 'require_result "bigquery-cloud-tests" "$BIGQUERY_RESULT" "success"' in source
 
 
-def test_oracle_runs_after_the_parallel_compose_matrix() -> None:
-    source = WORKFLOW.read_text(encoding="utf-8")
+def test_manual_runs_have_independent_concurrency_and_optional_target_and_mode_inputs(workflow):
+    inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+    assert inputs["adapters"]["required"] == "false"
+    assert inputs["runner_mode"]["type"] == "choice"
+    assert inputs["runner_mode"]["options"] == ["auto", "spot", "self-hosted"]
+    assert inputs["runner_mode"]["default"] == "auto"
+    group = workflow["concurrency"]["group"]
+    assert "${{ github.event_name }}" in group
+    assert "github.event_name == 'workflow_dispatch' && github.run_id" in group
 
-    assert "target for target in compose_targets if target != 'oracle'" in source
-    assert "print(f\"oracle={str('oracle' in compose_targets).lower()}\")" in source
-    oracle_job = source.index("  oracle-integration-tests:")
-    oracle_run = source.index("run: ci/run-integration-tests.sh oracle", oracle_job)
-    aggregate_job = source.index("  integration-tests:")
 
-    assert oracle_job < oracle_run < aggregate_job
-    assert "      - compose-integration-tests" in source[oracle_job:oracle_run]
+@pytest.mark.parametrize(
+    ("mode", "flag", "spot"),
+    [("auto", "", False), ("auto", "true", True), ("spot", "false", True), ("self-hosted", "true", False)],
+)
+def test_oracle_joins_spot_matrix_but_runs_after_shared_compose(workflow, tmp_path, mode, flag, spot):
+    jobs = workflow["jobs"]
+    selection = jobs["select-integration-tests"]
+    assert selection["runs-on"] == "ubuntu-latest"
+    step = next(s for s in selection["steps"] if s.get("id") == "select")
+    assert step["env"]["RUNNER_MODE"] == "${{ inputs.runner_mode || 'auto' }}"
+    assert step["env"]["ADAPTER_SPOT_RUNNERS"] == "${{ vars.ADAPTER_SPOT_RUNNERS }}"
+    assert step["env"]["ADAPTERS"] == "${{ inputs.adapters }}"
+    outputs = _run_selection(tmp_path, step, adapters="postgresql,oracle,bigquery", mode=mode, flag=flag)
+    assert outputs == {
+        "compose": ["oracle", "postgresql"] if spot else ["postgresql"],
+        "oracle": not spot,
+        "hana": False,
+        "cloud": ["bigquery"],
+        "use_spot": spot,
+        "spot_count": 2 if spot else 0,
+    }
+    assert selection["outputs"] == {name: "${{ steps.select.outputs." + name + " }}" for name in outputs}
+    oracle = jobs["oracle-integration-tests"]
+    assert "compose-integration-tests" in oracle["needs"]
+    assert "needs.select-integration-tests.outputs.oracle == 'true'" in oracle["if"]
+    assert any(s.get("run") == "ci/run-integration-tests.sh oracle" for s in oracle["steps"])
+
+
+def _run_selection(tmp_path, step, *, adapters, mode="spot", flag="", event="workflow_dispatch"):
+    output = tmp_path / "output"
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": event,
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "ADAPTERS": adapters,
+        "RUNNER_MODE": mode,
+        "ADAPTER_SPOT_RUNNERS": flag,
+    }
+    subprocess.run(["bash", "-e", "-c", step["run"]], env=env, cwd=REPO_ROOT, check=True)
+    return {key: json.loads(value) for key, value in (line.split("=", 1) for line in output.read_text().splitlines())}
+
+
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
+def test_full_sweep_allocates_one_spot_runner_per_enabled_compose_target(workflow, tmp_path, event):
+    step = next(s for s in workflow["jobs"]["select-integration-tests"]["steps"] if s.get("id") == "select")
+    outputs = _run_selection(tmp_path, step, adapters="", event=event, mode="auto", flag="true")
+    targets = tomllib.loads((REPO_ROOT / "ci/integration-targets.toml").read_text())["targets"]
+    enabled = sorted(k for k, v in targets.items() if v["kind"] == "compose" and v.get("enabled", True))
+    assert outputs["compose"] == enabled
+    assert outputs["spot_count"] == len(enabled)
+    assert outputs["hana"] is False
+    assert outputs["oracle"] is False
+
+
+def test_cloud_only_pilot_does_not_allocate_spot(workflow, tmp_path):
+    step = next(s for s in workflow["jobs"]["select-integration-tests"]["steps"] if s.get("id") == "select")
+    outputs = _run_selection(tmp_path, step, adapters="bigquery")
+    assert outputs["use_spot"] is True
+    assert outputs["spot_count"] == 0
+    assert outputs["compose"] == []
+    assert outputs["cloud"] == ["bigquery"]
+
+
+def test_spot_pool_lifecycle_and_credential_isolation(workflow):
+    jobs = workflow["jobs"]
+    events = "github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
+    assert jobs["select-integration-tests"]["if"] == events
+    assert workflow["permissions"] == {"contents": "read"}
+    assert "if" not in jobs["unit-tests"]
+    start, stop = jobs["spot-pool-start"], jobs["spot-pool-stop"]
+    assert set(start["needs"]) == {"unit-tests", "select-integration-tests"}
+    assert set(stop["needs"]) == {"select-integration-tests", "spot-pool-start", "compose-integration-tests"}
+    requires_pool = (
+        "needs.select-integration-tests.outputs.use_spot == 'true' && "
+        "needs.select-integration-tests.outputs.spot_count != '0'"
+    )
+    assert start["if"] == (
+        "needs.unit-tests.result == 'success' && needs.select-integration-tests.result == 'success' && " + requires_pool
+    )
+    assert stop["if"] == f"always() && ({events}) && {requires_pool} && needs.spot-pool-start.result != 'skipped'"
+    for name, job in jobs.items():
+        if name not in {"spot-pool-start", "spot-pool-stop"}:
+            assert "SPOT_RUNNER_ADMIN_TOKEN" not in str(job)
+            assert "SPOT_CI_AWS_ROLE_ARN" not in str(job)
+            assert job.get("permissions", {}).get("id-token") != "write"
+            continue
+        assert job["permissions"] == {"contents": "read", "id-token": "write"}
+        assert job["runs-on"] == """${{ fromJSON(vars.ADAPTER_SPOT_CONTROL_RUNNER || '"ubuntu-latest"') }}"""
+        checkout, credentials, action = job["steps"]
+        assert checkout["uses"].startswith("actions/checkout@")
+        assert credentials["uses"].startswith("aws-actions/configure-aws-credentials@")
+        assert credentials["with"]["role-to-assume"] == "${{ vars.SPOT_CI_AWS_ROLE_ARN }}"
+        assert credentials["with"]["aws-region"] == "us-east-1"
+        assert action["uses"] == "./.github/actions/spot-runner"
+        assert action["with"]["github-token"] == "${{ secrets.SPOT_RUNNER_ADMIN_TOKEN }}"
+        assert action["with"]["name"] == "integration"
+        assert action["with"]["mode"] == name.removeprefix("spot-pool-")
+    assert start["steps"][-1]["with"]["count"] == "${{ needs.select-integration-tests.outputs.spot_count }}"
+    assert start["outputs"] == {
+        "label": "${{ steps.pool.outputs.label }}",
+        "instance_ids": "${{ steps.pool.outputs.instance-ids }}",
+        "runner_ids": "${{ steps.pool.outputs.runner-ids }}",
+    }
+    assert stop["steps"][-1]["with"]["instance-ids"] == "${{ needs.spot-pool-start.outputs.instance_ids }}"
+    assert stop["steps"][-1]["with"]["runner-ids"] == "${{ needs.spot-pool-start.outputs.runner_ids }}"
+
+
+def test_compose_handles_skipped_pool_only_for_shared_hosts(workflow):
+    compose = workflow["jobs"]["compose-integration-tests"]
+    assert set(compose["needs"]) == {"unit-tests", "select-integration-tests", "spot-pool-start"}
+    assert " ".join(compose["if"].split()) == (
+        "always() && needs.unit-tests.result == 'success' && needs.select-integration-tests.result == 'success' && "
+        "needs.select-integration-tests.outputs.compose != '[]' && "
+        "((needs.select-integration-tests.outputs.use_spot == 'true' && needs.spot-pool-start.result == 'success') || "
+        "(needs.select-integration-tests.outputs.use_spot != 'true' && needs.spot-pool-start.result == 'skipped'))"
+    )
+    runner = compose["runs-on"]
+    assert "needs.select-integration-tests.outputs.use_spot == 'true'" in runner
+    assert """fromJSON(format('["{0}"]', needs.spot-pool-start.outputs.label))""" in runner
+    assert """matrix.adapter == 'mssql' && '["self-hosted","Linux","X64"]' || '["self-hosted"]'""" in runner
+
+
+@pytest.mark.parametrize("label", ["adapter-spot-123-2-integration", "adapter-spot-123-1-integration", ""])
+def test_stale_pool_fails_before_checkout_instead_of_waiting_on_a_dead_runner(workflow, label):
+    compose = workflow["jobs"]["compose-integration-tests"]
+    assert "format('adapter-spot-{0}-{1}-', github.run_id, github.run_attempt)" in compose["runs-on"]
+    assert "|| 'ubuntu-latest'" in compose["runs-on"]
+    guard = compose["steps"][0]
+    assert guard["if"] == "needs.select-integration-tests.outputs.use_spot == 'true'"
+    assert guard["env"]["POOL_LABEL"] == "${{ needs.spot-pool-start.outputs.label }}"
+    env = {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2", "POOL_LABEL": label}
+    result = subprocess.run(["bash", "-e", "-c", guard["run"]], env=env, capture_output=True, text=True)
+    if label == "adapter-spot-123-2-integration":
+        assert result.returncode == 0
+    else:
+        assert result.returncode != 0
+        assert "Re-run all jobs" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("use_spot", "compose", "count", "expected"),
+    [("true", "[]", "0", "skipped"), ("false", '["mysql"]', "0", "skipped"), ("true", '["oracle"]', "1", "success")],
+)
+def test_gate_requires_pool_success_only_for_allocated_spot_jobs(workflow, use_spot, compose, count, expected):
+    gate = workflow["jobs"]["integration-tests"]
+    assert "spot-pool-start" in gate["needs"]
+    step = gate["steps"][0]
+    assert step["env"]["SPOT_RESULT"] == "${{ needs.spot-pool-start.result }}"
+    env = {key: "skipped" for key in step["env"] if key.endswith("_RESULT")}
+    env.update(
+        UNIT_RESULT="success",
+        SELECT_RESULT="success",
+        USE_SPOT=use_spot,
+        SPOT_COUNT=count,
+        COMPOSE_TARGETS=compose,
+        COMPOSE_RESULT="skipped" if compose == "[]" else "success",
+        HANA_SELECTED="false",
+        ORACLE_SELECTED="false",
+        CLOUD_TARGETS="[]",
+    )
+    for status in ("success", "skipped", "failure", "cancelled"):
+        result = subprocess.run(
+            ["bash", "-e", "-c", step["run"]], env={**env, "SPOT_RESULT": status}, capture_output=True, text=True
+        )
+        assert (result.returncode == 0) == (status == expected), result.stderr
+        if status != expected:
+            assert "spot-pool-start result" in result.stderr
 
 
 def test_hana_is_serialized_and_requires_selected_job_success() -> None:
     source = WORKFLOW.read_text(encoding="utf-8")
-    assert "target != 'oracle' and target != 'hana'" in source
+    assert 'compose.remove("hana")' in source
     hana_job = source.index("  hana-integration-tests:")
     hana_run = source.index("run: ci/run-integration-tests.sh hana", hana_job)
     assert "      - compose-integration-tests" in source[hana_job:hana_run]

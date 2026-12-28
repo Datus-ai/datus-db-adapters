@@ -14,7 +14,8 @@ and job names stable, or update the ruleset and this document in the same change
 - `Python Format Check / format-check`
 - `Adapter CI / unit-tests`
 
-PR checks must stay deterministic and avoid database service startup. The shared
+On `pull_request`, Adapter CI runs only `unit-tests`. It has no Spot admin
+token or AWS OIDC permission and starts no database services. The shared
 impact selector computes transitive workspace dependents, runs their unit tests,
 and builds/imports packages whose runtime code or package metadata changed.
 Documentation, release tooling, and unit-test-only changes do not select live
@@ -37,9 +38,44 @@ select only affected Compose and cloud targets from the transitive package graph
   package without starting databases.
 - Shared selection, dependency-lock, and common workflow changes expand to all
   relevant targets.
-- Oracle runs after the parallel Compose matrix because its 19c cold DBCA
-  initialization is resource-intensive; other selected Compose targets remain
-  parallel.
+- Changes to the Spot action definition or runner script select all enabled
+  Compose targets.
+
+## Integration runners and manual pilots
+
+The Monday schedule runs every enabled integration target. A manual dispatch
+does the same when `adapters` is empty. Set `adapters` to a comma-separated list
+such as `postgresql,oracle` to limit integration coverage for a pilot. Unknown
+or disabled targets fail selection. Each dispatch has its own concurrency group
+so it cannot cancel the weekly run or another pilot.
+
+- `runner_mode=auto` (default) uses Spot when the repository variable
+  `ADAPTER_SPOT_RUNNERS` is `true`. Merge queue and weekly runs also follow
+  this variable. Unset it or set it to `false` to return to shared runners.
+- `runner_mode=self-hosted` forces shared runners for this dispatch. Oracle
+  runs after the parallel Compose matrix to isolate its heavy 19c cold DBCA
+  initialization. MSSQL requires Linux x64.
+- `runner_mode=spot` forces a single-use EC2 runner per Compose target. Oracle
+  runs in parallel on its own VM. The action tries on-demand capacity if Spot
+  capacity runs out. A failed pool start fails the gate. Cloud jobs and the
+  separate, disabled HANA job never consume a pool slot.
+
+Only `spot-pool-start` and `spot-pool-stop` use the `SPOT_RUNNER_ADMIN_TOKEN`
+secret and OIDC role configured by `SPOT_CI_AWS_ROLE_ARN` in `us-east-1`.
+The [db-adapters-runners inline policy](../.github/actions/spot-runner/iam-policy.json)
+records the repository-specific permissions for the shared runner infrastructure.
+Control jobs default to `ubuntu-latest`. To override them set
+`ADAPTER_SPOT_CONTROL_RUNNER` to a JSON runner string or array of labels.
+
+The gate requires pool startup to succeed only for a nonempty Spot matrix
+and requires it to be skipped otherwise. Cleanup runs independently after
+Compose, including on failed starts. It discovers instances and launch templates
+by repository, run URL and group tags and removes GitHub registrations by
+the matching run-attempt label even if startup published no IDs. VMs shut down
+after the job or at the 120-minute limit. Use **Re-run all jobs** or dispatch
+again to get a fresh pool. A partial rerun with an old label fails before checkout.
+
+## Shared runner and cache behavior
 
 Shared runners may already host unrelated services. The Doris CI target lets
 Docker allocate its loopback HTTP management port instead of reserving `48030`;
@@ -71,8 +107,7 @@ entries through `uv cache clean <package>` while preserving healthy packages.
 Repair failures fail the job; dependency installation and tests are not retried.
 The pinned uv version and namespace can be advanced together after validation.
 
-Manual dispatch runs the full enabled sweep. The scheduled Monday run is the
-weekly full Compose and enabled cloud safety net. MaxCompute is explicitly disabled in
+MaxCompute is explicitly disabled in
 `ci/integration-targets.toml` until a live CI instance and repository secrets
 are available. Its standalone workflow remains available for explicit
 validation after credentials are provisioned. Packages without a configured

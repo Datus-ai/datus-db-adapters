@@ -10,9 +10,23 @@ on:
   schedule:
     - cron: "17 18 * * 1"
   workflow_dispatch:
+    inputs:
+      adapters:
+        description: Comma-separated integration targets (e.g. postgresql,oracle). Leave empty for all enabled targets.
+        type: string
+        required: false
+      runner_mode:
+        description: Compose runner mode (auto follows ADAPTER_SPOT_RUNNERS)
+        type: choice
+        required: false
+        default: auto
+        options:
+          - auto
+          - spot
+          - self-hosted
 
 concurrency:
-  group: adapter-ci-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}
+  group: adapter-ci-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -91,6 +105,8 @@ jobs:
       oracle: ${{ steps.select.outputs.oracle }}
       hana: ${{ steps.select.outputs.hana }}
       cloud: ${{ steps.select.outputs.cloud }}
+      use_spot: ${{ steps.select.outputs.use_spot }}
+      spot_count: ${{ steps.select.outputs.spot_count }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -106,43 +122,107 @@ jobs:
         id: select
         env:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          ADAPTERS: ${{ inputs.adapters }}
+          RUNNER_MODE: ${{ inputs.runner_mode || 'auto' }}
+          ADAPTER_SPOT_RUNNERS: ${{ vars.ADAPTER_SPOT_RUNNERS }}
         run: |
-          if [ -n "${MERGE_GROUP_BASE_SHA}" ]; then
-            selection="$(python3 ci/select_affected.py \
-              --base "${MERGE_GROUP_BASE_SHA}" \
-              --format json)"
-            python3 ci/select_affected.py \
-              --base "${MERGE_GROUP_BASE_SHA}" \
-              --format summary >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            args=(--base "${MERGE_GROUP_BASE_SHA:?Missing merge group base}")
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$ADAPTERS" ]]; then
+            args=(--targets "$ADAPTERS")
           else
-            selection="$(python3 ci/select_affected.py --all --format json)"
-            python3 ci/select_affected.py --all --format summary >> "$GITHUB_STEP_SUMMARY"
+            args=(--all)
           fi
+          selection="$(python3 ci/select_affected.py "${args[@]}" --format json)"
+          python3 ci/select_affected.py "${args[@]}" --format summary >> "$GITHUB_STEP_SUMMARY"
 
           python3 - "$selection" <<'PY' >> "$GITHUB_OUTPUT"
           import json
+          import os
           import sys
 
           selection = json.loads(sys.argv[1])
-          compose_targets = selection["compose_targets"]
-          print(f"compose={json.dumps([target for target in compose_targets if target != 'oracle' and target != 'hana'], separators=(',', ':'))}")
-          print(f"oracle={str('oracle' in compose_targets).lower()}")
-          print(f"hana={str('hana' in compose_targets).lower()}")
+          mode = os.environ["RUNNER_MODE"]
+          use_spot = mode == "spot" or (mode == "auto" and os.environ["ADAPTER_SPOT_RUNNERS"] == "true")
+          compose = selection["compose_targets"]
+          # Oracle only needs serialization on shared hosts. HANA always runs separately.
+          oracle = not use_spot and "oracle" in compose
+          hana = "hana" in compose
+          if oracle:
+              compose.remove("oracle")
+          if hana:
+              compose.remove("hana")
+          print(f"compose={json.dumps(compose, separators=(',', ':'))}")
+          print(f"oracle={str(oracle).lower()}")
+          print(f"hana={str(hana).lower()}")
           print(f"cloud={json.dumps(selection['cloud_targets'], separators=(',', ':'))}")
+          print(f"use_spot={str(use_spot).lower()}")
+          print(f"spot_count={len(compose) if use_spot else 0}")
           PY
 
+  spot-pool-start:
+    if: >-
+      needs.unit-tests.result == 'success' &&
+      needs.select-integration-tests.result == 'success' &&
+      needs.select-integration-tests.outputs.use_spot == 'true' &&
+      needs.select-integration-tests.outputs.spot_count != '0'
+    needs: [unit-tests, select-integration-tests]
+    runs-on: ${{ fromJSON(vars.ADAPTER_SPOT_CONTROL_RUNNER || '"ubuntu-latest"') }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      label: ${{ steps.pool.outputs.label }}
+      instance_ids: ${{ steps.pool.outputs.instance-ids }}
+      runner_ids: ${{ steps.pool.outputs.runner-ids }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.SPOT_CI_AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - id: pool
+        uses: ./.github/actions/spot-runner
+        with:
+          mode: start
+          name: integration
+          count: ${{ needs.select-integration-tests.outputs.spot_count }}
+          github-token: ${{ secrets.SPOT_RUNNER_ADMIN_TOKEN }}
+
   compose-integration-tests:
-    if: needs.select-integration-tests.result == 'success' && needs.select-integration-tests.outputs.compose != '[]'
-    needs:
-      - unit-tests
-      - select-integration-tests
-    runs-on: ${{ fromJSON(matrix.adapter == 'mssql' && '["self-hosted","Linux","X64"]' || '["self-hosted"]') }}
+    if: >-
+      always() &&
+      needs.unit-tests.result == 'success' &&
+      needs.select-integration-tests.result == 'success' &&
+      needs.select-integration-tests.outputs.compose != '[]' &&
+      ((needs.select-integration-tests.outputs.use_spot == 'true' && needs.spot-pool-start.result == 'success') ||
+       (needs.select-integration-tests.outputs.use_spot != 'true' && needs.spot-pool-start.result == 'skipped'))
+    needs: [unit-tests, select-integration-tests, spot-pool-start]
+    # A partial rerun can inherit a dead label. Schedule only its error step on a hosted runner.
+    runs-on: >-
+      ${{ needs.select-integration-tests.outputs.use_spot == 'true' &&
+          (startsWith(needs.spot-pool-start.outputs.label, format('adapter-spot-{0}-{1}-', github.run_id, github.run_attempt)) &&
+           fromJSON(format('["{0}"]', needs.spot-pool-start.outputs.label)) || 'ubuntu-latest') ||
+          fromJSON(matrix.adapter == 'mssql' && '["self-hosted","Linux","X64"]' || '["self-hosted"]') }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         adapter: ${{ fromJSON(needs.select-integration-tests.outputs.compose || '[]') }}
     steps:
+      - name: Verify Spot pool belongs to this attempt
+        id: pool-guard
+        if: needs.select-integration-tests.outputs.use_spot == 'true'
+        env:
+          POOL_LABEL: ${{ needs.spot-pool-start.outputs.label }}
+        run: |
+          if [[ "$POOL_LABEL" != "adapter-spot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-"* ]]; then
+            echo "::error::Stale Spot pool. Use Re-run all jobs or a fresh dispatch."
+            exit 1
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -172,8 +252,36 @@ jobs:
         run: uv run --no-project python -m ci.run_tls_integration_tests "${{ matrix.adapter }}"
 
       - name: Stop ${{ matrix.adapter }} integration services
-        if: always()
+        if: always() && steps.pool-guard.outcome != 'failure'
         run: ci/run-integration-tests.sh --cleanup-only "${{ matrix.adapter }}"
+
+  spot-pool-stop:
+    if: >-
+      always() &&
+      (github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      needs.select-integration-tests.outputs.use_spot == 'true' &&
+      needs.select-integration-tests.outputs.spot_count != '0' &&
+      needs.spot-pool-start.result != 'skipped'
+    needs: [select-integration-tests, spot-pool-start, compose-integration-tests]
+    runs-on: ${{ fromJSON(vars.ADAPTER_SPOT_CONTROL_RUNNER || '"ubuntu-latest"') }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.SPOT_CI_AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - uses: ./.github/actions/spot-runner
+        with:
+          mode: stop
+          name: integration
+          instance-ids: ${{ needs.spot-pool-start.outputs.instance_ids }}
+          runner-ids: ${{ needs.spot-pool-start.outputs.runner_ids }}
+          github-token: ${{ secrets.SPOT_RUNNER_ADMIN_TOKEN }}
 
   oracle-integration-tests:
     if: >-
@@ -323,6 +431,7 @@ jobs:
     needs:
       - unit-tests
       - select-integration-tests
+      - spot-pool-start
       - compose-integration-tests
       - oracle-integration-tests
       - hana-integration-tests
@@ -336,6 +445,9 @@ jobs:
         env:
           UNIT_RESULT: ${{ needs.unit-tests.result }}
           SELECT_RESULT: ${{ needs.select-integration-tests.result }}
+          SPOT_RESULT: ${{ needs.spot-pool-start.result }}
+          USE_SPOT: ${{ needs.select-integration-tests.outputs.use_spot }}
+          SPOT_COUNT: ${{ needs.select-integration-tests.outputs.spot_count }}
           COMPOSE_RESULT: ${{ needs.compose-integration-tests.result }}
           ORACLE_RESULT: ${{ needs.oracle-integration-tests.result }}
           HANA_RESULT: ${{ needs.hana-integration-tests.result }}
@@ -362,6 +474,12 @@ jobs:
 
           require_result "unit-tests" "$UNIT_RESULT" "success"
           require_result "select-integration-tests" "$SELECT_RESULT" "success"
+
+          if [ "$USE_SPOT" = "true" ] && [ "$SPOT_COUNT" != "0" ]; then
+            require_result "spot-pool-start" "$SPOT_RESULT" "success"
+          else
+            require_result "spot-pool-start" "$SPOT_RESULT" "skipped"
+          fi
 
           if [ "$COMPOSE_TARGETS" = "[]" ]; then
             require_result "compose-integration-tests" "$COMPOSE_RESULT" "skipped"
