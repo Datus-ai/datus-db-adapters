@@ -51,7 +51,7 @@ def test_impersonation_rejects_empty_control_and_wildcard(dialect, target):
 
 
 @pytest.mark.parametrize(
-    "target", ["a.b", "'alice'", 'a"b', "a b", "@host", "a@", "a@b@c", "a@b c", "a@b'c", "a@b\\c", "a@*", "a@host/path"]
+    "target", [".ab", "'alice'", 'a"b', "a b", "@host", "a@", "a@b@c", "a@b c", "a@b'c", "a@b\\c", "a@*", "a@host/path"]
 )
 def test_impersonation_rejects_invalid_starrocks_identity(target):
     from datus_db_core import DbImpersonation, validate_impersonation_target
@@ -64,6 +64,8 @@ def test_impersonation_rejects_invalid_starrocks_identity(target):
     ("target", "expected"),
     [
         ("alice", ("alice", "%")),
+        ("alice.wang", ("alice.wang", "%")),
+        ("sales.east.reader@192.%", ("sales.east.reader", "192.%")),
         ("A_12@%.example.com", ("A_12", "%.example.com")),
         ("alice@127.0.0.1", ("alice", "127.0.0.1")),
     ],
@@ -74,7 +76,7 @@ def test_impersonation_parses_starrocks_identity(target, expected):
     assert validate_impersonation_target("starrocks", DbImpersonation("user", target)) == expected
 
 
-@pytest.mark.parametrize("target", ["alice", "alice+team@example.com"])
+@pytest.mark.parametrize("target", ["alice", "alice.wang", "alice+team@example.com"])
 def test_impersonation_accepts_trino_user_and_email(target):
     from datus_db_core import DbImpersonation, validate_impersonation_target
 
@@ -120,6 +122,7 @@ def test_impersonation_scope_restores_outer_identity_after_error():
     ("dialect", "target"),
     [
         ("postgresql", 'Reader "A"'),
+        ("postgresql", "warehouse.reader"),
         ("postgres", "数" * 21),
         ("postgresql", "a" * 63),
         ("clickhouse", "Reader-A.+@%/"),

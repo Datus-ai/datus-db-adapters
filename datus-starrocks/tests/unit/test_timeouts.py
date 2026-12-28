@@ -206,7 +206,7 @@ def test_impersonation_socket_order_and_cleanup(failure):
 
     from pymysql.constants import CLIENT
 
-    assume = "EXECUTE AS 'alice'@'%.example.com' WITH NO REVERT"
+    assume = "EXECUTE AS 'alice.wang'@'%.example.com' WITH NO REVERT"
     catalog = "SET CATALOG `external`"
     use = "USE `app`"
     query = "SELECT 42 AS answer"
@@ -225,7 +225,7 @@ def test_impersonation_socket_order_and_cleanup(failure):
         connector = StarRocksConnector(
             {"username": "service", "port": server.port, "timeout_seconds": 1, "catalog": "external", "database": "app"}
         )
-        identity = DbImpersonation("user", "alice@%.example.com")
+        identity = DbImpersonation("user", "alice.wang@%.example.com")
         engine = connector._ensure_engine()
         try:
             with patch.object(engine, "connect", side_effect=AssertionError("shared pool checkout")) as checkout:
