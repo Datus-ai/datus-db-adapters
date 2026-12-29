@@ -12,7 +12,7 @@ docker pull --platform linux/amd64 "$image" >/dev/null
 id="$(docker create --platform linux/amd64 "$image")"
 trap 'docker rm "$id" >/dev/null' EXIT
 docker cp "$id:/opt/microsoft/msodbcsql18" "$client_dir/"
-for lib in libodbc.so.2 libodbcinst.so.2; do
+for lib in libodbc.so.2 libodbcinst.so.2 libltdl.so.7; do
   docker cp -L "$id:/usr/lib/x86_64-linux-gnu/$lib" "$client_dir/lib/$lib"
 done
 driver="$(find "$client_dir/msodbcsql18/lib64" -name 'libmsodbcsql-*.so*' -type f -print -quit)"
