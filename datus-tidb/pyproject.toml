@@ -18,7 +18,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "datus-db-core>=0.1.14",
+    "datus-db-core>=0.1.15",
     "datus-mysql>=0.1.15",
     "datus-sqlalchemy>=0.1.17",
     "pymysql>=1.1.1",
