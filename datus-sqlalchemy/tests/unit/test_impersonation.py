@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from datus_db_core import DatusDbException, DbImpersonation
+from datus_db_core import DatusDbException, DbImpersonation, impersonation_scope
 from datus_sqlalchemy import SQLAlchemyConnector
 
 
@@ -20,7 +20,7 @@ class RoleConnector(UnsupportedConnector):
     @contextmanager
     def _conn(self, *args, **kwargs):
         self.checkout()
-        yield Mock()
+        yield Mock(**{"exec_driver_sql.return_value.rowcount": 1})
 
 
 def test_sqlalchemy_default_has_no_impersonation_capability():
@@ -31,10 +31,17 @@ def test_sqlalchemy_default_has_no_impersonation_capability():
             pytest.fail("An adapter without role support accepted the scope")
 
 
-def test_role_impersonation_rejects_write_entry_points_before_checkout():
-    connector = RoleConnector("sqlite://", dialect="postgresql")
+@pytest.mark.parametrize(
+    ("dialect", "identity"),
+    [
+        ("postgresql", DbImpersonation("role", "reader")),
+        ("bigquery", DbImpersonation("service_account", "reader@project.iam.gserviceaccount.com")),
+    ],
+)
+def test_impersonation_rejects_write_entry_points_before_checkout(dialect, identity):
+    connector = RoleConnector("sqlite://", dialect=dialect)
     connector.checkout = Mock()
-    with connector.impersonation_scope(DbImpersonation("role", "reader")):
+    with impersonation_scope(identity):
         for method in ("execute_insert", "execute_update", "execute_delete", "execute_ddl", "execute_content_set"):
             # Even a SELECT must not reach an entry point that would commit.
             result = getattr(connector, method)("SELECT 1")

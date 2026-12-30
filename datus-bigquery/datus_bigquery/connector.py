@@ -3,19 +3,30 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union, override
 
+from google.auth.exceptions import GoogleAuthError
+from google.auth.impersonated_credentials import Credentials
 from pandas import isna
-from sqlalchemy import create_engine, event, inspect
+from sqlalchemy import URL, create_engine, event, inspect
 from sqlalchemy.pool import NullPool
 
-from datus_db_core import TABLE_TYPE, DatusDbException, ErrorCode, get_logger
+from datus_db_core import (
+    TABLE_TYPE,
+    DatusDbException,
+    DbImpersonation,
+    ErrorCode,
+    get_active_impersonation,
+    get_logger,
+    validate_impersonation_sql,
+)
 from datus_sqlalchemy import SQLAlchemyConnector
 
 from .config import BigQueryConfig
 from .handlers import parse_bigquery_identifier
-from .timeouts import create_client
+from .timeouts import BoundedBigQueryClient, create_client, create_impersonated_client, create_impersonated_credentials
 
 logger = get_logger(__name__)
 
@@ -30,6 +41,8 @@ class BigQueryConnector(SQLAlchemyConnector):
     Therefore per-call Datus context overrides select an engine from a small
     LRU cache instead of issuing a session-level ``USE`` statement.
     """
+
+    supports_impersonation = True
 
     def __init__(self, config: Union[BigQueryConfig, dict]):
         if isinstance(config, dict):
@@ -46,8 +59,64 @@ class BigQueryConnector(SQLAlchemyConnector):
         self._default_catalog = config.project
         self._default_database = config.dataset or ""
         self._engines: OrderedDict[Tuple[str, str], Any] = OrderedDict()
+        self._impersonated_credentials = ContextVar[tuple[DbImpersonation, Credentials] | None](
+            f"bigquery_impersonated_credentials_{id(self)}", default=None
+        )
 
     # ==================== Connection Management ====================
+
+    @property
+    @override
+    def supports_streaming_read(self) -> bool:
+        if get_active_impersonation() is not None:
+            return False
+        return super().supports_streaming_read
+
+    @contextmanager
+    def impersonated_session(self, impersonation: DbImpersonation):
+        """Share only the target credentials across checkouts within one operation."""
+        with self.impersonation_scope(impersonation):
+            credentials = create_impersonated_credentials(self.bigquery_config, impersonation)
+            token = self._impersonated_credentials.set((impersonation, credentials))
+            try:
+                yield
+            finally:
+                self._impersonated_credentials.reset(token)
+
+    @contextmanager
+    def _impersonated_client(
+        self, identity: DbImpersonation, project: str, dataset: str = ""
+    ) -> Iterator[BoundedBigQueryClient]:
+        scoped = self._impersonated_credentials.get()
+        if scoped is not None and scoped[0] == identity:
+            credentials = scoped[1]
+        else:
+            credentials = create_impersonated_credentials(self.bigquery_config, identity)
+        config = self.bigquery_config.model_copy(update={"project": project, "dataset": dataset})
+        try:
+            with closing(create_impersonated_client(config, credentials)) as client:
+                yield client
+        except GoogleAuthError:
+            # SDK errors must not reach the generic SQLAlchemy exception logger.
+            raise DatusDbException(ErrorCode.DB_CONNECTION_FAILED, message="BigQuery authentication failed") from None
+
+    @contextmanager
+    def _impersonated_conn(self, identity: DbImpersonation, project: str, dataset: str):
+        with self._impersonated_client(identity, project, dataset) as client:
+            url = URL.create("bigquery", host=project, database=dataset, query={"user_supplied_client": "true"})
+            engine = create_engine(
+                url, poolclass=NullPool, connect_args={"client": client, "prefer_bqstorage_client": False}
+            )
+            try:
+
+                @event.listens_for(engine, "before_cursor_execute")
+                def guard_sql(connection, cursor, sql, parameters, context, executemany):
+                    validate_impersonation_sql(sql, "bigquery")
+
+                with engine.connect() as conn:
+                    yield conn
+            finally:
+                engine.dispose()
 
     @staticmethod
     def _build_connection_string(project: str, dataset: str = "") -> str:
@@ -71,6 +140,8 @@ class BigQueryConnector(SQLAlchemyConnector):
         return kwargs
 
     def _get_engine(self, project: str, dataset: str = ""):
+        if get_active_impersonation() is not None:
+            raise DatusDbException(ErrorCode.DB_EXECUTION_ERROR, message="Impersonation cannot use the shared engine")
         key = (project, dataset)
         with self._engine_lock:
             if key in self._engines:
@@ -123,6 +194,10 @@ class BigQueryConnector(SQLAlchemyConnector):
     ) -> Iterator[Any]:
         project = catalog_name or self.catalog_name
         dataset = database_name or self.database_name
+        if (identity := get_active_impersonation()) is not None:
+            with self._impersonated_conn(identity, project, dataset) as conn:
+                yield conn
+            return
         engine = self._get_engine(project, dataset)
         conn = engine.connect()
         try:
@@ -455,7 +530,13 @@ class BigQueryConnector(SQLAlchemyConnector):
     def get_databases(self, catalog_name: str = "", include_sys: bool = False) -> List[str]:
         project = catalog_name or self.catalog_name
         try:
-            datasets = inspect(self._get_engine(project)).get_schema_names()
+            if (identity := get_active_impersonation()) is not None:
+                with self._impersonated_client(identity, project) as client:
+                    datasets = [dataset.dataset_id for dataset in client.list_datasets(project=project)]
+            else:
+                datasets = inspect(self._get_engine(project)).get_schema_names()
+        except DatusDbException:
+            raise
         except Exception as exc:
             raise self._handle_exception(exc, operation="list BigQuery datasets") from exc
         if include_sys:

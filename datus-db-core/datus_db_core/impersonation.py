@@ -13,7 +13,7 @@ from .exceptions import DatusDbException, ErrorCode
 
 @dataclass(frozen=True)
 class DbImpersonation:
-    mode: Literal["user", "role"]
+    mode: Literal["user", "role", "service_account"]
     target: str
 
 
@@ -22,7 +22,16 @@ _STARROCKS_USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.]*")
 _STARROCKS_HOST = re.compile(r"[A-Za-z0-9_.:%-]+")
 _TRINO_USER = re.compile(r"[!-~]+")
 _CLICKHOUSE_ROLE_FORBIDDEN = frozenset("*,`'\";\\?&=")
-_IMPERSONATION_MODES = {"trino": "user", "starrocks": "user", "postgresql": "role", "clickhouse": "role"}
+_BIGQUERY_SERVICE_ACCOUNT = re.compile(
+    r"[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com"
+)
+_IMPERSONATION_MODES = {
+    "bigquery": "service_account",
+    "trino": "user",
+    "starrocks": "user",
+    "postgresql": "role",
+    "clickhouse": "role",
+}
 
 
 def impersonation_dialect(dialect: str) -> str:
@@ -34,7 +43,7 @@ def impersonation_dialect(dialect: str) -> str:
 
 
 def validate_impersonation_target(dialect: str, impersonation: DbImpersonation) -> tuple[str, str] | str | None:
-    """Validate a target and return the role or the StarRocks user/host pair."""
+    """Validate a target and return the role, service account, or the StarRocks user/host pair."""
     dialect = impersonation_dialect(dialect)
     if impersonation.mode != _IMPERSONATION_MODES[dialect]:
         raise DatusDbException(ErrorCode.COMMON_INVALID_PARAMETER, message="Invalid impersonation mode")
@@ -45,6 +54,10 @@ def validate_impersonation_target(dialect: str, impersonation: DbImpersonation) 
     )
     if not isinstance(target, str) or not target or "*" in target:
         raise invalid_target
+    if dialect == "bigquery":
+        if not _BIGQUERY_SERVICE_ACCOUNT.fullmatch(target):
+            raise invalid_target
+        return target
     if dialect == "postgresql":
         if target.casefold() == "none" or any(category(char) in {"Cc", "Cs"} for char in target):
             raise invalid_target

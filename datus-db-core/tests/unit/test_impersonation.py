@@ -19,7 +19,6 @@ from datus_db_core import DatusDbException
         "redshift",
         "oracle",
         "athena",
-        "bigquery",
         "mssql",
         "hana",
         "databricks",
@@ -152,10 +151,58 @@ def test_clickhouse_rejects_invalid_role(target):
 
 @pytest.mark.parametrize(
     ("dialect", "mode"),
-    [("postgres", "user"), ("postgresql", "user"), ("clickhouse", "user"), ("starrocks", "role")],
+    [
+        ("postgres", "user"),
+        ("postgresql", "user"),
+        ("clickhouse", "user"),
+        ("starrocks", "role"),
+        ("bigquery", "user"),
+        ("bigquery", "role"),
+    ],
 )
 def test_impersonation_mode_is_specific_to_dialect(dialect, mode):
     from datus_db_core import DbImpersonation, validate_impersonation_target
 
     with pytest.raises(DatusDbException, match="impersonation mode"):
         validate_impersonation_target(dialect, DbImpersonation(mode, "reader"))
+
+
+@pytest.mark.parametrize("name", ["abcde1", "reader-1", "a" * 30])
+def test_bigquery_accepts_user_managed_service_account(name):
+    from datus_db_core import DbImpersonation, validate_impersonation_target
+
+    target = f"{name}@{name}.iam.gserviceaccount.com"
+    assert validate_impersonation_target("bigquery", DbImpersonation("service_account", target)) == target
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        " reader@project.iam.gserviceaccount.com",
+        "reader@project.iam.gserviceaccount.com ",
+        "reader@project.iam.gserviceaccount.com\n",
+        "read\x00er@project.iam.gserviceaccount.com",
+        "Reader@project.iam.gserviceaccount.com",
+        "reader@Project.iam.gserviceaccount.com",
+        "abcde@project.iam.gserviceaccount.com",
+        "reader@abcde.iam.gserviceaccount.com",
+        f"{'a' * 31}@project.iam.gserviceaccount.com",
+        f"reader@{'a' * 31}.iam.gserviceaccount.com",
+        "1reader@project.iam.gserviceaccount.com",
+        "reader-@project.iam.gserviceaccount.com",
+        "reader@project-.iam.gserviceaccount.com",
+        "reader@domain:project.iam.gserviceaccount.com",
+        "reader@project..iam.gserviceaccount.com",
+        "reader@project.iam.gserviceaccount.com?x=1",
+        "reader@project.iam.gserviceaccount.com/path",
+        "read%2Fer@project.iam.gserviceaccount.com",
+        "read*er@project.iam.gserviceaccount.com",
+        "123456-compute@developer.gserviceaccount.com",
+        "project@appspot.gserviceaccount.com",
+    ],
+)
+def test_bigquery_rejects_invalid_service_account(target):
+    from datus_db_core import DbImpersonation, validate_impersonation_target
+
+    with pytest.raises(DatusDbException, match="impersonation target"):
+        validate_impersonation_target("bigquery", DbImpersonation("service_account", target))

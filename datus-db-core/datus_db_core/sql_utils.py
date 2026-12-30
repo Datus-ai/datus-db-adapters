@@ -7,6 +7,7 @@ from typing import Any, Dict, Optional
 
 import sqlglot
 from sqlglot import expressions
+from sqlglot.dialects.bigquery import BigQuery
 from sqlglot.dialects.clickhouse import ClickHouse
 from sqlglot.dialects.postgres import Postgres
 from sqlglot.dialects.starrocks import StarRocks
@@ -349,12 +350,37 @@ class _ClickHouseReadTokenizer(ClickHouse.Tokenizer):
     COMMANDS = set()
 
 
+class _BigQueryReadTokenizer(BigQuery.Tokenizer):
+    COMMANDS = set()
+    # Treat raw bytes as one raw literal for validation only. Keep the SQL sent to BigQuery intact.
+    RAW_STRINGS = BigQuery.Tokenizer.RAW_STRINGS + [
+        (prefix + quote, quote)
+        for prefix in ("rb", "rB", "Rb", "RB", "br", "bR", "Br", "BR")
+        for quote in BigQuery.Tokenizer.QUOTES
+    ]
+
+
 _IMPERSONATION_PARSERS = {
+    "bigquery": (BigQuery, _BigQueryReadTokenizer),
     "trino": (Trino, _TrinoReadTokenizer),
     "starrocks": (StarRocks, _StarRocksReadTokenizer),
     "postgresql": (Postgres, _PostgresReadTokenizer),
     "clickhouse": (ClickHouse, _ClickHouseReadTokenizer),
 }
+
+
+def _is_bigquery_read(query: expressions.Expression) -> bool:
+    # SQLGlot also parses scalar operands such as (1) UNION ALL SELECT 2.
+    pending = [query]
+    while pending:
+        node = pending.pop()
+        while isinstance(node, (expressions.Subquery, expressions.Paren)):
+            node = node.this
+        if isinstance(node, expressions.SetOperation):
+            pending.extend((node.this, node.expression))
+        elif not isinstance(node, expressions.Select):
+            return False
+    return True
 
 
 def validate_impersonation_sql(sql: str, dialect: str) -> None:
@@ -378,20 +404,26 @@ def validate_impersonation_sql(sql: str, dialect: str) -> None:
         first = tokens[0].text.upper()
         if user_mode and first in {"SHOW", "DESCRIBE", "DESC"} and len(tokens) > 1:
             return
-        if not user_mode and tokens[0].token_type == TokenType.SHOW:
+        if dialect in {"postgresql", "clickhouse"} and tokens[0].token_type == TokenType.SHOW:
             # SQLGlot treats these dialects' SHOW syntax as an opaque command.
             # The full token stream still has to be a single metadata statement.
             if len(tokens) < 2 or any(token.token_type == TokenType.INTO for token in tokens):
                 raise error
             return
-        if first == "EXPLAIN":
+        if first == "EXPLAIN" and dialect != "bigquery":
             tokens = _explain_query_tokens(tokens, dialect)
         describe = dialect == "clickhouse" and tokens and tokens[0].token_type in {TokenType.DESCRIBE, TokenType.DESC}
-        if not tokens or (not describe and tokens[0].token_type not in {TokenType.SELECT, TokenType.WITH}):
+        starts = {TokenType.SELECT, TokenType.WITH}
+        if dialect == "bigquery":
+            starts.add(TokenType.L_PAREN)
+        if not tokens or (not describe and tokens[0].token_type not in starts):
             raise error
         (query,) = parser_dialect().parser().parse(tokens, sql)
         read_types = (expressions.Describe,) if describe else (expressions.Select, expressions.SetOperation)
-        if not isinstance(query, read_types):
+        if dialect == "bigquery":
+            if not _is_bigquery_read(query):
+                raise error
+        elif not isinstance(query, read_types):
             raise error
         if (
             query.find(
