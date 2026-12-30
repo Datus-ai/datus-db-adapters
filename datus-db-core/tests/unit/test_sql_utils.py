@@ -642,3 +642,86 @@ def test_impersonation_sql_rejects_unlisted_dialect(dialect):
 
     with pytest.raises(DatusDbException, match="does not support impersonation"):
         validate_impersonation_sql("SELECT 1", dialect)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "WITH t AS (SELECT 1 AS n) SELECT n FROM t",
+        "(SELECT 1) UNION ALL SELECT 2",
+        "((SELECT 1))",
+        "(WITH t AS (SELECT 1) SELECT * FROM t)",
+        "SELECT table_name, ddl FROM `my-project`.`sales`.INFORMATION_SCHEMA.TABLES ORDER BY table_name",
+        "SELECT column_name FROM `my-project`.`sales`.INFORMATION_SCHEMA.COLUMNS WHERE table_name = 'orders'",
+        "SELECT * FROM `my-project`.`sales`.`orders` LIMIT 5",
+        "SELECT IF(x > 0, 'positive', 'other') FROM UNNEST([1, 2]) AS x",
+    ],
+)
+def test_bigquery_impersonation_allows_read_queries(sql):
+    from datus_db_core import validate_impersonation_sql
+
+    validate_impersonation_sql(sql, "bigquery")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT rb'a;b' AS note; DROP TABLE t",
+        "SELECT br'a;b' AS note;",
+        "(SELECT 1);",
+        "(SELECT 1); SELECT 2",
+        "(SELECT 1 INTO t)",
+        "(SELECT * FROM t FOR UPDATE) UNION ALL SELECT 1",
+        "(WITH x AS (DELETE FROM t RETURNING id) SELECT * FROM x)",
+        "(EXPLAIN SELECT 1)",
+        "(SHOW TABLES)",
+        "(1) UNION ALL SELECT 2",
+        "(SELECT 1) UNION ALL (1)",
+        "(SELECT 1) UNION ALL (DELETE FROM t)",
+        "SELECT 1;",
+        "SELECT 1; SELECT 2",
+        "SELECT 1; DROP TABLE t",
+        "SHOW TABLES",
+        "DESCRIBE t",
+        "EXPLAIN SELECT 1",
+        "BEGIN SELECT 1; END",
+        "DECLARE x INT64",
+        "SET x = 1",
+        "IF TRUE THEN SELECT 1; END IF",
+        "LOOP BREAK; END LOOP",
+        "WHILE TRUE DO BREAK; END WHILE",
+        "CALL p()",
+        "EXECUTE IMMEDIATE 'SELECT 1'",
+        "EXPORT DATA OPTIONS(uri='gs://bucket/*', format='CSV') AS SELECT 1",
+        "LOAD DATA INTO t FROM FILES(format='CSV', uris=['gs://bucket/*'])",
+        "CREATE TEMP TABLE t AS SELECT 1",
+        "CREATE TEMP FUNCTION f() AS (1)",
+        "INSERT INTO t SELECT 1",
+        "UPDATE t SET n=1",
+        "DROP TABLE t",
+        "WITH c AS (DELETE FROM t RETURNING id) SELECT * FROM c",
+        "SELECT 1 INTO t",
+        "SELECT * FROM t FOR UPDATE",
+    ],
+)
+def test_bigquery_impersonation_rejects_scripts_commands_and_writes(sql):
+    from datus_db_core import DatusDbException, validate_impersonation_sql
+
+    with pytest.raises(DatusDbException, match="read-only"):
+        validate_impersonation_sql(sql, "bigquery")
+
+
+@pytest.mark.parametrize("prefix", ["br", "rb", "Br", "bR", "Rb", "rB", "BR", "RB"])
+@pytest.mark.parametrize("quote", ["'", '"', "'''", '"""'])
+def test_bigquery_impersonation_raw_bytes(prefix, quote):
+    from datus_db_core import validate_impersonation_sql
+
+    validate_impersonation_sql(f"SELECT {prefix}{quote}a;b{quote} AS note", "bigquery")
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "clickhouse", "trino", "starrocks"])
+def test_parenthesized_impersonation_entry_is_bigquery_only(dialect):
+    from datus_db_core import DatusDbException, validate_impersonation_sql
+
+    with pytest.raises(DatusDbException, match="read-only"):
+        validate_impersonation_sql("(SELECT 1) UNION ALL SELECT 2", dialect)

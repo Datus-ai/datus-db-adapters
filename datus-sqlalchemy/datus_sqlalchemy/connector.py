@@ -658,7 +658,7 @@ class SQLAlchemyConnector(BaseSqlConnector, MigrationTargetMixin):
     @staticmethod
     def _reject_role_impersonated_write() -> None:
         identity = get_active_impersonation()
-        if identity is not None and identity.mode == "role":
+        if identity is not None and identity.mode in {"role", "service_account"}:
             raise DatusDbException(ErrorCode.DB_EXECUTION_ERROR, message="Impersonation forbids writes and batches")
 
     @override
